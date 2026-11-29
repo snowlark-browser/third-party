@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..75b50f09
+index 00000000..f231f016
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,684 @@
+@@ -0,0 +1,698 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1064,6 +1064,20 @@ index 00000000..75b50f09
 +   is attr()-tainted when its conditions read attr()-tainted values. Media features and container style
 +   queries refuse `random()` (csswg-drafts 10982; `contains_random_function`), and the `property-scoped`
 +   random key of an alias is its property's.
++109. **CSS UI 4 carets and legacy UI names** (`values/specified/ui.rs`, `values/computed/ui.rs`, the
++   `mod.rs` re-exports, `properties/longhands.toml`, `properties/shorthands.toml`,
++   `properties/shorthands.rs`, `properties/data.py`, `servo/selector_parser.rs`): the `caret-shape`
++   (`auto | bar | block | underscore`) and `caret-animation` (`auto | manual`) longhands, inherited, and
++   the `caret` shorthand (`<'caret-color'> || <'caret-animation'> || <'caret-shape'>`, serialized
++   without its initial values); `cursor`'s legacy `-webkit-grab`, `-webkit-grabbing`, `-webkit-zoom-in`
++   and `-webkit-zoom-out` as aliases of the standard keywords (beside the `-moz-` ones); and
++   `::-webkit-date-and-time-value` among the named `::-webkit-` parts, so that `@supports selector()`
++   accepts it.
++110. **`lh` with `line-height: normal`** (`font_metrics.rs`, `device/servo.rs` `calc_line_height`,
++   `device/gecko.rs`): `FontMetrics::normal_line_height`, which the embedder's provider fills with the
++   first available font's ascent, descent and line gap, is what `normal` resolves to for the `lh` and
++   `rlh` units (CSS Values 4 §6.1.1); without it 1.2em. Upstream resolved `normal` to 0, so
++   `height: 1lh` collapsed a box whenever its line height was `normal`.
 +
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
@@ -1331,6 +1345,18 @@ index 0906f5d4..6a43a273 100644
      }
  }
  
+diff --git a/device/gecko.rs b/device/gecko.rs
+index afa0879e..0034eb9e 100644
+--- a/device/gecko.rs
++++ b/device/gecko.rs
+@@ -173,6 +173,7 @@ impl Device {
+                 None
+             },
+             ascent: gecko_metrics.mAscent,
++            normal_line_height: None,
+             script_percent_scale_down: if gecko_metrics.mScriptPercentScaleDown > 0. {
+                 Some(gecko_metrics.mScriptPercentScaleDown)
+             } else {
 diff --git a/device/mod.rs b/device/mod.rs
 index 7c841f2c..17b723b6 100644
 --- a/device/mod.rs
@@ -1363,7 +1389,7 @@ index 7c841f2c..17b723b6 100644
      /// calculation of root font-relative metrics.
      pub fn set_root_style(&self, style: &Arc<ComputedValues>) {
 diff --git a/device/servo.rs b/device/servo.rs
-index 69dc37b6..b412d8ab 100644
+index 69dc37b6..abbe3220 100644
 --- a/device/servo.rs
 +++ b/device/servo.rs
 @@ -61,6 +61,14 @@ pub(super) struct ExtraDeviceData {
@@ -1390,7 +1416,25 @@ index 69dc37b6..b412d8ab 100644
              },
          }
      }
-@@ -299,6 +309,16 @@ impl Device {
+@@ -132,8 +142,15 @@ impl Device {
+         _element: Option<()>,
+     ) -> NonNegativeLength {
+         (match font.line_height {
+-            // TODO: compute `normal` from the font metrics
+-            LineHeight::Normal => CSSPixelLength::new(0.),
++            // Snowlark patch: `normal` from the first available font's metrics, as layout uses it
++            // (CSS Inline 3 §5.1), so `1lh` is one line of text set with `line-height: normal`.
++            // Without metrics, 1.2em: the usual normal line height of a font.
++            LineHeight::Normal => {
++                let size = font.font_size.computed_size();
++                self.query_font_metrics(false, font, size, QueryFontMetricsFlags::empty(), true)
++                    .normal_line_height
++                    .unwrap_or(size * 1.2)
++            },
+             LineHeight::Number(number) => font.font_size.computed_size() * number.0,
+             LineHeight::Length(length) => length.0,
+         })
+@@ -299,6 +316,16 @@ impl Device {
          self.extra.media_data.media_type = media_type;
      }
  
@@ -1407,7 +1451,7 @@ index 69dc37b6..b412d8ab 100644
      /// Return the media type of the current device.
      pub fn media_type(&self) -> MediaType {
          self.extra.media_data.media_type.clone()
-@@ -333,6 +353,18 @@ impl Device {
+@@ -333,6 +360,18 @@ impl Device {
          self.extra.media_data.prefers_color_scheme
      }
  
@@ -1426,7 +1470,7 @@ index 69dc37b6..b412d8ab 100644
      /// Set the [`PointerCapbabilities`] value for the primary pointer on this [`Device`]
      ///
      /// Note that this does not update any associated `Stylist`. For this you must call
-@@ -361,20 +393,14 @@ impl Device {
+@@ -361,20 +400,14 @@ impl Device {
          self.extra.media_data.all_pointer_capabilities
      }
  
@@ -1455,7 +1499,7 @@ index 69dc37b6..b412d8ab 100644
      }
  
      pub(crate) fn system_color(
-@@ -410,6 +436,8 @@ impl Device {
+@@ -410,6 +443,8 @@ impl Device {
                  | SystemColor::Threedhighlight
                  | SystemColor::Threedlightshadow => srgb(107, 107, 107),
                  SystemColor::Buttontext => srgb(245, 245, 245),
@@ -1464,7 +1508,7 @@ index 69dc37b6..b412d8ab 100644
                  SystemColor::Canvas
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
                  | SystemColor::Activecaption
-@@ -419,15 +447,15 @@ impl Device {
+@@ -419,15 +454,15 @@ impl Device {
                  | SystemColor::Infobackground
                  | SystemColor::Menu
                  | SystemColor::Scrollbar
@@ -1484,7 +1528,7 @@ index 69dc37b6..b412d8ab 100644
                  SystemColor::Graytext
                  // Deprecated system colors (CSS Color 4) mapped to Graytext.
                  | SystemColor::Inactivecaptiontext => srgb(155, 155, 155),
-@@ -437,6 +465,8 @@ impl Device {
+@@ -437,6 +472,8 @@ impl Device {
                  SystemColor::Marktext => srgb(255, 255, 255),
                  SystemColor::Selecteditem => srgb(153, 200, 255),
                  SystemColor::Selecteditemtext => srgb(59, 59, 59),
@@ -1493,7 +1537,7 @@ index 69dc37b6..b412d8ab 100644
              }
          } else {
              match system_color {
-@@ -481,12 +511,15 @@ impl Device {
+@@ -481,12 +518,15 @@ impl Device {
                  SystemColor::Graytext
                  // Deprecated system colors (CSS Color 4) mapped to Graytext.
                  | SystemColor::Inactivecaptiontext => srgb(109, 109, 109),
@@ -1511,7 +1555,7 @@ index 69dc37b6..b412d8ab 100644
              }
          }
      }
-@@ -533,3 +566,31 @@ impl Device {
+@@ -533,3 +573,31 @@ impl Device {
          None
      }
  }
@@ -1770,6 +1814,29 @@ index 8d840001..d6adb0b0 100644
              Self::Italic => ComputedFontStyleRange(FontStyle::ITALIC, FontStyle::ITALIC),
              Self::Oblique(ref first, ref second) => {
                  let (min, max) = sort_range(first.degrees()?, second.degrees()?);
+diff --git a/font_metrics.rs b/font_metrics.rs
+index 75018c56..16705b2c 100644
+--- a/font_metrics.rs
++++ b/font_metrics.rs
+@@ -22,6 +22,10 @@ pub struct FontMetrics {
+     pub ic_width: Option<Length>,
+     /// The ascent of the font (a value is always available for this).
+     pub ascent: Length,
++    /// Snowlark patch: the used value of `line-height: normal` for the first available font (its
++    /// ascent, descent and line gap), which the `lh` and `rlh` units resolve against (CSS Values 4
++    /// §6.1.1). `None` when the provider cannot tell.
++    pub normal_line_height: Option<Length>,
+     /// Script scale down factor for math-depth 1.
+     /// https://w3c.github.io/mathml-core/#dfn-scriptpercentscaledown
+     pub script_percent_scale_down: Option<f32>,
+@@ -38,6 +42,7 @@ impl Default for FontMetrics {
+             cap_height: None,
+             ic_width: None,
+             ascent: Length::new(0.0),
++            normal_line_height: None,
+             script_percent_scale_down: None,
+             script_script_percent_scale_down: None,
+         }
 diff --git a/matching.rs b/matching.rs
 index a6335e94..bc2bd941 100644
 --- a/matching.rs
@@ -2219,7 +2286,7 @@ index 7b5c8a80..780775de 100644
      "-webkit-shape-margin",
  ]
 diff --git a/properties/data.py b/properties/data.py
-index bde5c817..c866da3b 100644
+index bde5c817..7416aca2 100644
 --- a/properties/data.py
 +++ b/properties/data.py
 @@ -531,6 +531,8 @@ class Longhand(Property):
@@ -2231,11 +2298,13 @@ index bde5c817..c866da3b 100644
              "Size",
              "SVGLength",
              "SVGStrokeDashArray",
-@@ -554,6 +556,15 @@ class Longhand(Property):
+@@ -554,6 +556,17 @@ class Longhand(Property):
          if self.predefined_type:
              return self.predefined_type in {
                  "BackgroundOrigin",
 +                # Snowlark patch: the keyword longhands Snowlark adds.
++                "CaretAnimation",
++                "CaretShape",
 +                "ColumnWrap",
 +                "InterpolateSize",
 +                "WebkitBoxAlign",
@@ -2247,7 +2316,7 @@ index bde5c817..c866da3b 100644
                  "WhiteSpaceCollapse",
                  "FontVariantCaps",
                  "FontVariantPosition",
-@@ -591,7 +602,7 @@ class Longhand(Property):
+@@ -591,7 +604,7 @@ class Longhand(Property):
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -2256,7 +2325,7 @@ index bde5c817..c866da3b 100644
                  "Hyphens",
                  "EmptyCells",
                  "BorderCollapse",
-@@ -1372,13 +1383,26 @@ class PropertyRestrictions:
+@@ -1372,13 +1385,26 @@ class PropertyRestrictions:
  
      # https://drafts.csswg.org/css-pseudo/#highlight-pseudos
      # https://drafts.csswg.org/css-pseudo/#highlight-styling
@@ -2394,7 +2463,7 @@ index 58cc9111..b0c72402 100644
      ///
      /// SERVO ONLY: This doesn't properly handle things like updating 'em' units
 diff --git a/properties/longhands.toml b/properties/longhands.toml
-index 1a78e05f..dceae7da 100644
+index 1a78e05f..0794ab39 100644
 --- a/properties/longhands.toml
 +++ b/properties/longhands.toml
 @@ -129,7 +129,6 @@ affects = "layout"
@@ -2454,7 +2523,36 @@ index 1a78e05f..dceae7da 100644
  [caption-side]
  type = "table::CaptionSide"
  initial = "computed::table::CaptionSide::Top"
-@@ -545,7 +562,7 @@ servo_restyle_damage = "rebuild_stacking_context"
+@@ -514,6 +531,28 @@ ignored_when_colors_disabled = true
+ servo_restyle_damage = "repaint"
+ affects = "paint"
+ 
++# Snowlark patch (SNOWLARK-PATCHES.md 109): CSS UI 4 §5.2.2, §5.2.3.
++[caret-animation]
++type = "CaretAnimation"
++initial = "computed::CaretAnimation::Auto"
++struct = "inherited_ui"
++engine = "servo"
++animation_type = "discrete"
++spec = "https://drafts.csswg.org/css-ui-4/#caret-animation"
++servo_restyle_damage = "repaint"
++affects = "paint"
++
++# Snowlark patch (SNOWLARK-PATCHES.md 109).
++[caret-shape]
++type = "CaretShape"
++initial = "computed::CaretShape::Auto"
++struct = "inherited_ui"
++engine = "servo"
++animation_type = "discrete"
++spec = "https://drafts.csswg.org/css-ui-4/#caret-shape"
++servo_restyle_damage = "repaint"
++affects = "paint"
++
+ [clear]
+ type = "Clear"
+ initial = "computed::Clear::None"
+@@ -545,7 +584,7 @@ servo_restyle_damage = "rebuild_stacking_context"
  type = "FillRule"
  initial = "Default::default()"
  struct = "inherited_svg"
@@ -2463,7 +2561,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/masking.html#ClipRuleProperty"
  affects = "paint"
-@@ -570,6 +587,8 @@ servo_restyle_damage = "repaint"
+@@ -570,6 +609,8 @@ servo_restyle_damage = "repaint"
  affects = "paint"
  
  [column-count]
@@ -2472,7 +2570,7 @@ index 1a78e05f..dceae7da 100644
  type = "ColumnCount"
  initial = "computed::ColumnCount::Auto"
  struct = "column"
-@@ -582,39 +601,48 @@ affects = "layout"
+@@ -582,39 +623,48 @@ affects = "layout"
  type = "length::NonNegativeLengthPercentageOrNormal"
  initial = "computed::length::NonNegativeLengthPercentageOrNormal::normal()"
  struct = "position"
@@ -2525,7 +2623,7 @@ index 1a78e05f..dceae7da 100644
  type = "length::NonNegativeLengthOrAuto"
  initial = "computed::length::NonNegativeLengthOrAuto::auto()"
  struct = "column"
-@@ -623,6 +651,26 @@ spec = "https://drafts.csswg.org/css-multicol/#propdef-column-width"
+@@ -623,6 +673,26 @@ spec = "https://drafts.csswg.org/css-multicol/#propdef-column-width"
  servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
@@ -2552,7 +2650,7 @@ index 1a78e05f..dceae7da 100644
  [contain]
  type = "Contain"
  initial = "specified::Contain::empty()"
-@@ -636,7 +684,7 @@ affects = "layout"
+@@ -636,7 +706,7 @@ affects = "layout"
  type = "ContainIntrinsicSize"
  initial = "computed::ContainIntrinsicSize::None"
  struct = "position"
@@ -2561,7 +2659,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "contain-intrinsic-size"
  logical = true
  spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
-@@ -646,7 +694,7 @@ affects = "layout"
+@@ -646,7 +716,7 @@ affects = "layout"
  type = "ContainIntrinsicSize"
  initial = "computed::ContainIntrinsicSize::None"
  struct = "position"
@@ -2570,7 +2668,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "contain-intrinsic-size"
  spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
  affects = "layout"
-@@ -655,7 +703,7 @@ affects = "layout"
+@@ -655,7 +725,7 @@ affects = "layout"
  type = "ContainIntrinsicSize"
  initial = "computed::ContainIntrinsicSize::None"
  struct = "position"
@@ -2579,7 +2677,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "contain-intrinsic-size"
  logical = true
  spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
-@@ -665,7 +713,7 @@ affects = "layout"
+@@ -665,7 +735,7 @@ affects = "layout"
  type = "ContainIntrinsicSize"
  initial = "computed::ContainIntrinsicSize::None"
  struct = "position"
@@ -2588,7 +2686,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "contain-intrinsic-size"
  spec = "https://drafts.csswg.org/css-sizing-4/#intrinsic-size-override"
  affects = "layout"
-@@ -701,7 +749,9 @@ affects = "layout"
+@@ -701,7 +771,9 @@ affects = "layout"
  type = "ContentVisibility"
  initial = "computed::ContentVisibility::Visible"
  struct = "box"
@@ -2599,7 +2697,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-contain/#content-visibility"
  affects = "layout"
  
-@@ -844,7 +894,7 @@ affects = "layout"
+@@ -844,7 +916,7 @@ affects = "layout"
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -2608,7 +2706,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodColorProperty"
  affects = "paint"
  
-@@ -852,7 +902,7 @@ affects = "paint"
+@@ -852,7 +924,7 @@ affects = "paint"
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -2617,7 +2715,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodOpacityProperty"
  affects = "paint"
  
-@@ -886,12 +936,11 @@ extra_prefixes = ["moz:layout.css.prefixes.font-features"]
+@@ -886,12 +958,11 @@ extra_prefixes = ["moz:layout.css.prefixes.font-features"]
  spec = "https://drafts.csswg.org/css-fonts-3/#propdef-font-language-override"
  affects = "layout"
  
@@ -2631,7 +2729,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -934,6 +983,7 @@ gecko_ffi_name = "mFont.style"
+@@ -934,6 +1005,7 @@ gecko_ffi_name = "mFont.style"
  servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
@@ -2639,7 +2737,7 @@ index 1a78e05f..dceae7da 100644
  [font-synthesis-position]
  type = "FontSynthesis"
  initial = "computed::FontSynthesis::Auto"
-@@ -944,6 +994,7 @@ animation_type = "discrete"
+@@ -944,6 +1016,7 @@ animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-fonts-4/#font-synthesis-position"
  affects = "layout"
  
@@ -2647,7 +2745,7 @@ index 1a78e05f..dceae7da 100644
  [font-synthesis-small-caps]
  type = "FontSynthesis"
  initial = "computed::FontSynthesis::Auto"
-@@ -954,6 +1005,7 @@ animation_type = "discrete"
+@@ -954,6 +1027,7 @@ animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-fonts-4/#font-synthesis-small-caps"
  affects = "layout"
  
@@ -2655,7 +2753,7 @@ index 1a78e05f..dceae7da 100644
  [font-synthesis-style]
  type = "FontSynthesisStyle"
  initial = "computed::FontSynthesisStyle::Auto"
-@@ -1255,7 +1307,7 @@ affects = "layout"
+@@ -1255,7 +1329,7 @@ affects = "layout"
  type = "Color"
  initial = "computed::Color::WHITE"
  struct = "svg"
@@ -2664,7 +2762,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.fxtf.org/filter-effects-1#LightingColorProperty"
  affects = "paint"
  
-@@ -1300,7 +1352,7 @@ affects = "layout"
+@@ -1300,7 +1374,7 @@ affects = "layout"
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -2673,7 +2771,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1309,7 +1361,7 @@ affects = "layout"
+@@ -1309,7 +1383,7 @@ affects = "layout"
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -2682,7 +2780,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1318,7 +1370,7 @@ affects = "layout"
+@@ -1318,7 +1392,7 @@ affects = "layout"
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -2691,7 +2789,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1419,6 +1471,15 @@ rule_types_allowed = ["style", "keyframe", "position-try"]
+@@ -1419,6 +1493,15 @@ rule_types_allowed = ["style", "keyframe", "position-try"]
  servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
@@ -2707,7 +2805,7 @@ index 1a78e05f..dceae7da 100644
  [object-position]
  type = "Position"
  initial = "computed::Position::center()"
-@@ -1431,7 +1492,6 @@ affects = "layout"
+@@ -1431,7 +1514,6 @@ affects = "layout"
  type = "PositionOrAuto"
  initial = "computed::PositionOrAuto::auto()"
  struct = "box"
@@ -2715,7 +2813,7 @@ index 1a78e05f..dceae7da 100644
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-anchor-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1442,7 +1502,6 @@ affects = "overflow"
+@@ -1442,7 +1524,6 @@ affects = "overflow"
  type = "LengthPercentage"
  initial = "computed::LengthPercentage::zero()"
  struct = "box"
@@ -2723,7 +2821,7 @@ index 1a78e05f..dceae7da 100644
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-distance-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1452,7 +1511,7 @@ affects = "overflow"
+@@ -1452,7 +1533,7 @@ affects = "overflow"
  type = "OffsetPath"
  initial = "computed::OffsetPath::none()"
  struct = "box"
@@ -2732,7 +2830,7 @@ index 1a78e05f..dceae7da 100644
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-path-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1462,7 +1521,6 @@ affects = "overflow"
+@@ -1462,7 +1543,6 @@ affects = "overflow"
  type = "OffsetPosition"
  initial = "computed::OffsetPosition::normal()"
  struct = "box"
@@ -2740,7 +2838,7 @@ index 1a78e05f..dceae7da 100644
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-position-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1473,7 +1531,6 @@ affects = "overflow"
+@@ -1473,7 +1553,6 @@ affects = "overflow"
  type = "OffsetRotate"
  initial = "computed::OffsetRotate::auto()"
  struct = "box"
@@ -2748,7 +2846,7 @@ index 1a78e05f..dceae7da 100644
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-rotate-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1499,6 +1556,8 @@ affects = "layout"
+@@ -1499,6 +1578,8 @@ affects = "layout"
  
  [outline-color]
  type = "Color"
@@ -2757,7 +2855,7 @@ index 1a78e05f..dceae7da 100644
  initial = "computed_value::T::currentcolor()"
  struct = "outline"
  ignored_when_colors_disabled = true
-@@ -1536,10 +1595,10 @@ affects = "overflow"
+@@ -1536,10 +1617,10 @@ affects = "overflow"
  type = "OverflowAnchor"
  initial = "computed::OverflowAnchor::Auto"
  struct = "box"
@@ -2769,7 +2867,7 @@ index 1a78e05f..dceae7da 100644
  affects = ""
  
  [overflow-block]
-@@ -1557,6 +1616,8 @@ affects = "layout"
+@@ -1557,6 +1638,8 @@ affects = "layout"
  type = "OverflowClipMargin"
  initial = "computed::OverflowClipMargin::zero()"
  struct = "margin"
@@ -2778,7 +2876,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-overflow/#propdef-overflow-clip-margin"
  affects = "overflow"
  
-@@ -1666,7 +1727,7 @@ affects = "layout"
+@@ -1666,7 +1749,7 @@ affects = "layout"
  type = "SVGPaintOrder"
  initial = "computed::SVGPaintOrder::normal()"
  struct = "inherited_svg"
@@ -2787,7 +2885,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#PaintOrder"
  affects = "paint"
-@@ -1791,7 +1852,6 @@ affects = "layout"
+@@ -1791,7 +1874,6 @@ affects = "layout"
  type = "Resize"
  initial = "computed::Resize::None"
  struct = "box"
@@ -2795,7 +2893,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  gecko_ffi_name = "mResize"
  spec = "https://drafts.csswg.org/css-ui/#propdef-resize"
-@@ -1839,29 +1899,29 @@ spec = "https://drafts.csswg.org/css-transforms-2/#individual-transforms"
+@@ -1839,29 +1921,29 @@ spec = "https://drafts.csswg.org/css-transforms-2/#individual-transforms"
  servo_restyle_damage = "recalculate_overflow"
  affects = "overflow"
  
@@ -2828,7 +2926,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-type"
  animation_type = "discrete"
  affects = "paint"
-@@ -1932,7 +1992,7 @@ affects = "paint"
+@@ -1932,7 +2014,7 @@ affects = "paint"
  type = "ScrollbarGutter"
  initial = "computed::ScrollbarGutter::AUTO"
  struct = "box"
@@ -2837,7 +2935,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-overflow-3/#scrollbar-gutter-property"
  affects = "layout"
-@@ -1941,7 +2001,7 @@ affects = "layout"
+@@ -1941,7 +2023,7 @@ affects = "layout"
  type = "Opacity"
  initial = "0.0"
  struct = "box"
@@ -2846,7 +2944,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-shapes/#shape-image-threshold-property"
  affects = "layout"
  
-@@ -1949,7 +2009,7 @@ affects = "layout"
+@@ -1949,7 +2031,7 @@ affects = "layout"
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "box"
@@ -2855,7 +2953,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-shapes/#shape-margin-property"
  affects = "layout"
  
-@@ -1957,7 +2017,7 @@ affects = "layout"
+@@ -1957,7 +2039,7 @@ affects = "layout"
  type = "basic_shape::ShapeOutside"
  initial = "generics::basic_shape::ShapeOutside::None"
  struct = "box"
@@ -2864,7 +2962,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-shapes/#shape-outside-property"
  affects = "layout"
  
-@@ -1975,7 +2035,7 @@ affects = "layout"
+@@ -1975,7 +2057,7 @@ affects = "layout"
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -2873,7 +2971,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopColorProperties"
  affects = "paint"
  
-@@ -1983,7 +2043,7 @@ affects = "paint"
+@@ -1983,7 +2065,7 @@ affects = "paint"
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -2882,7 +2980,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopOpacityProperty"
  affects = "paint"
  
-@@ -2117,7 +2177,7 @@ affects = "overflow"
+@@ -2117,7 +2199,7 @@ affects = "overflow"
  type = "TransformBox"
  initial = "computed::TransformBox::ViewBox"
  struct = "box"
@@ -2891,7 +2989,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2350,7 +2410,7 @@ affects = ""
+@@ -2350,7 +2432,7 @@ affects = ""
  type = "VectorEffect"
  initial = "computed::VectorEffect::none()"
  struct = "svg"
@@ -2900,7 +2998,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2521,7 +2581,6 @@ affects = "paint"
+@@ -2521,7 +2603,6 @@ affects = "paint"
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "inherited_text"
@@ -2908,7 +3006,7 @@ index 1a78e05f..dceae7da 100644
  ignored_when_colors_disabled = true
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
  affects = "paint"
-@@ -2530,7 +2589,6 @@ affects = "paint"
+@@ -2530,7 +2611,6 @@ affects = "paint"
  type = "LineWidth"
  initial = "app_units::Au(0)"
  struct = "inherited_text"
@@ -2916,7 +3014,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2635,7 +2693,6 @@ affects = "layout"
+@@ -2635,7 +2715,6 @@ affects = "layout"
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -2924,7 +3022,7 @@ index 1a78e05f..dceae7da 100644
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property"
  affects = "overflow"
-@@ -2686,6 +2743,8 @@ servo_restyle_damage = "rebuild_stacking_context"
+@@ -2686,6 +2765,8 @@ servo_restyle_damage = "rebuild_stacking_context"
  affects = "overflow"
  
  [writing-mode]
@@ -2933,7 +3031,7 @@ index 1a78e05f..dceae7da 100644
  type = "WritingModeProperty"
  initial = "computed::WritingModeProperty::HorizontalTb"
  struct = "inherited_box"
-@@ -2868,6 +2927,8 @@ ignored_when_colors_disabled = true
+@@ -2868,6 +2949,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-block-start-color]
@@ -2942,7 +3040,7 @@ index 1a78e05f..dceae7da 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2878,6 +2939,8 @@ ignored_when_colors_disabled = true
+@@ -2878,6 +2961,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-block-end-color]
@@ -2951,7 +3049,7 @@ index 1a78e05f..dceae7da 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2888,6 +2951,8 @@ ignored_when_colors_disabled = true
+@@ -2888,6 +2973,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-inline-start-color]
@@ -2960,7 +3058,7 @@ index 1a78e05f..dceae7da 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2899,6 +2964,8 @@ ignored_when_colors_disabled = true
+@@ -2899,6 +2986,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-inline-end-color]
@@ -2969,7 +3067,7 @@ index 1a78e05f..dceae7da 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2950,6 +3017,8 @@ logical_group = "border-style"
+@@ -2950,6 +3039,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-block-start-style]
@@ -2978,7 +3076,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -2961,6 +3030,8 @@ logical_group = "border-style"
+@@ -2961,6 +3052,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-block-end-style]
@@ -2987,7 +3085,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -2972,6 +3043,8 @@ logical_group = "border-style"
+@@ -2972,6 +3065,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-inline-start-style]
@@ -2996,7 +3094,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -2984,6 +3057,8 @@ logical_group = "border-style"
+@@ -2984,6 +3079,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-inline-end-style]
@@ -3005,7 +3103,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -3040,6 +3115,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3040,6 +3137,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-block-start-width]
@@ -3014,7 +3112,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3051,6 +3128,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3051,6 +3150,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-block-end-width]
@@ -3023,7 +3121,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3062,6 +3141,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3062,6 +3163,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-inline-start-width]
@@ -3032,7 +3130,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3074,6 +3155,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3074,6 +3177,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-inline-end-width]
@@ -3041,7 +3139,7 @@ index 1a78e05f..dceae7da 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3326,6 +3409,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3326,6 +3431,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-block-start]
@@ -3050,7 +3148,7 @@ index 1a78e05f..dceae7da 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3339,6 +3424,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3339,6 +3446,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-block-end]
@@ -3059,7 +3157,7 @@ index 1a78e05f..dceae7da 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3352,6 +3439,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3352,6 +3461,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-inline-start]
@@ -3068,7 +3166,7 @@ index 1a78e05f..dceae7da 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3366,6 +3455,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3366,6 +3477,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-inline-end]
@@ -3077,7 +3175,7 @@ index 1a78e05f..dceae7da 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3393,7 +3484,7 @@ affects = "layout"
+@@ -3393,7 +3506,7 @@ affects = "layout"
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3086,7 +3184,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3494,7 @@ affects = ""
+@@ -3403,7 +3516,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3095,7 +3193,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3504,7 @@ affects = ""
+@@ -3413,7 +3526,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3104,7 +3202,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3514,7 @@ affects = ""
+@@ -3423,7 +3536,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3113,7 +3211,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3524,7 @@ affects = ""
+@@ -3433,7 +3546,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3122,7 +3220,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3535,7 @@ affects = ""
+@@ -3444,7 +3557,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3131,7 +3229,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3546,7 @@ affects = ""
+@@ -3455,7 +3568,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3140,7 +3238,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3557,7 @@ affects = ""
+@@ -3466,7 +3579,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3149,7 +3247,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3518,6 +3609,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3518,6 +3631,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-block-start]
@@ -3158,7 +3256,7 @@ index 1a78e05f..dceae7da 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3529,6 +3622,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3529,6 +3644,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-block-end]
@@ -3167,7 +3265,7 @@ index 1a78e05f..dceae7da 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3540,6 +3635,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3540,6 +3657,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-inline-start]
@@ -3176,7 +3274,7 @@ index 1a78e05f..dceae7da 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3552,6 +3649,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3552,6 +3671,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-inline-end]
@@ -3185,7 +3283,7 @@ index 1a78e05f..dceae7da 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3567,7 +3666,7 @@ affects = "layout"
+@@ -3567,7 +3688,7 @@ affects = "layout"
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3194,7 +3292,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +3676,7 @@ affects = ""
+@@ -3577,7 +3698,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3203,7 +3301,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +3686,7 @@ affects = ""
+@@ -3587,7 +3708,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3212,7 +3310,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +3696,7 @@ affects = ""
+@@ -3597,7 +3718,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3221,7 +3319,7 @@ index 1a78e05f..dceae7da 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +3706,7 @@ affects = ""
+@@ -3607,7 +3728,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3230,7 +3328,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +3717,7 @@ affects = ""
+@@ -3618,7 +3739,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3239,7 +3337,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +3728,7 @@ affects = ""
+@@ -3629,7 +3750,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3248,7 +3346,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +3739,7 @@ affects = ""
+@@ -3640,7 +3761,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3257,7 +3355,7 @@ index 1a78e05f..dceae7da 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3692,6 +3791,8 @@ affects = "paint"
+@@ -3692,6 +3813,8 @@ affects = "paint"
  servo_restyle_damage = "repaint"
  
  [box-decoration-break]
@@ -3266,7 +3364,7 @@ index 1a78e05f..dceae7da 100644
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
  animation_type = "discrete"
-@@ -3739,6 +3840,17 @@ affects = ""
+@@ -3739,6 +3862,17 @@ affects = ""
  type = "ScrollBehavior"
  initial = "computed::ScrollBehavior::Auto"
  
@@ -3284,7 +3382,7 @@ index 1a78e05f..dceae7da 100644
  [isolation]
  struct = "box"
  spec = "https://drafts.fxtf.org/compositing/#isolation"
-@@ -3770,7 +3882,7 @@ initial = "computed::Orient::Inline"
+@@ -3770,7 +3904,7 @@ initial = "computed::Orient::Inline"
  
  [column-fill]
  struct = "column"
@@ -3293,7 +3391,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-fill"
  animation_type = "discrete"
  affects = "layout"
-@@ -3778,6 +3890,8 @@ type = "ColumnFill"
+@@ -3778,6 +3912,8 @@ type = "ColumnFill"
  initial = "computed::ColumnFill::Balance"
  
  [column-span]
@@ -3302,7 +3400,7 @@ index 1a78e05f..dceae7da 100644
  struct = "column"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
  animation_type = "discrete"
-@@ -3805,6 +3919,7 @@ gecko_ffi_name = "mFont.kerning"
+@@ -3805,6 +3941,7 @@ gecko_ffi_name = "mFont.kerning"
  type = "FontKerning"
  initial = "computed::FontKerning::Auto"
  
@@ -3310,7 +3408,7 @@ index 1a78e05f..dceae7da 100644
  [font-variant-emoji]
  struct = "font"
  servo_pref = "layout.css.font-variant-emoji.enabled"
-@@ -3903,7 +4018,7 @@ initial = "computed::TextOrientation::Mixed"
+@@ -3903,7 +4040,7 @@ initial = "computed::TextOrientation::Mixed"
  
  [image-orientation]
  struct = "inherited_box"
@@ -3319,7 +3417,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4027,7 @@ initial = "computed::ImageOrientation::FromImage"
+@@ -3912,7 +4049,7 @@ initial = "computed::ImageOrientation::FromImage"
  
  [text-anchor]
  struct = "inherited_svg"
@@ -3328,7 +3426,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4036,7 @@ initial = "computed::TextAnchor::Start"
+@@ -3921,7 +4058,7 @@ initial = "computed::TextAnchor::Start"
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -3337,7 +3435,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4045,7 @@ initial = "computed::ColorInterpolation::Srgb"
+@@ -3930,7 +4067,7 @@ initial = "computed::ColorInterpolation::Srgb"
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -3346,7 +3444,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4054,7 @@ initial = "computed::ColorInterpolation::Linearrgb"
+@@ -3939,7 +4076,7 @@ initial = "computed::ColorInterpolation::Linearrgb"
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -3355,7 +3453,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3986,7 +4101,7 @@ servo_pref = "layout.css.hyphens.enabled"
+@@ -3986,7 +4123,7 @@ servo_pref = "layout.css.hyphens.enabled"
  spec = "https://drafts.csswg.org/css-text/#propdef-hyphens"
  animation_type = "discrete"
  affects = "layout"
@@ -3364,7 +3462,7 @@ index 1a78e05f..dceae7da 100644
  type = "Hyphens"
  initial = "computed::Hyphens::Manual"
  
-@@ -4001,6 +4116,45 @@ aliases = ["-webkit-text-size-adjust"]
+@@ -4001,6 +4138,45 @@ aliases = ["-webkit-text-size-adjust"]
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
  
@@ -3410,7 +3508,7 @@ index 1a78e05f..dceae7da 100644
  [ruby-align]
  struct = "inherited_text"
  servo_pref = "layout.css.ruby.enabled"
-@@ -4249,7 +4403,6 @@ initial = "computed::WindowShadow::Auto"
+@@ -4249,7 +4425,6 @@ initial = "computed::WindowShadow::Auto"
  
  [field-sizing]
  struct = "ui"
@@ -3418,7 +3516,7 @@ index 1a78e05f..dceae7da 100644
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4290,6 +4443,65 @@ aliases = ["-webkit-box-orient"]
+@@ -4290,6 +4465,65 @@ aliases = ["-webkit-box-orient"]
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
  
@@ -3604,7 +3702,7 @@ index 7aa338f4..91473d8b 100644
              self.visited_style,
              % for style_struct in data.active_style_structs():
 diff --git a/properties/shorthands.rs b/properties/shorthands.rs
-index 35c75eaf..4dcd4a70 100644
+index 35c75eaf..8693b0c7 100644
 --- a/properties/shorthands.rs
 +++ b/properties/shorthands.rs
 @@ -542,7 +542,7 @@ pub mod border {
@@ -3771,7 +3869,71 @@ index 35c75eaf..4dcd4a70 100644
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -3463,6 +3510,19 @@ pub mod mask {
+@@ -3106,6 +3153,63 @@ pub mod text_emphasis {
+     }
+ }
+ 
++/// Snowlark patch (SNOWLARK-PATCHES.md 109): CSS UI 4 §5.2.4, `<'caret-color'> ||
++/// <'caret-animation'> || <'caret-shape'>`.
++pub mod caret {
++    pub use crate::properties::generated::shorthands::caret::*;
++
++    use super::*;
++    use crate::properties::longhands::{caret_animation, caret_color, caret_shape};
++
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        let mut color = None;
++        let mut animation = None;
++        let mut shape = None;
++        let mut parsed = 0;
++        loop {
++            parsed += 1;
++            try_parse_one!(context, input, color, caret_color::parse);
++            try_parse_one!(context, input, animation, caret_animation::parse);
++            try_parse_one!(context, input, shape, caret_shape::parse);
++            parsed -= 1;
++            break;
++        }
++        if parsed == 0 {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        Ok(expanded! {
++            caret_color: unwrap_or_initial!(caret_color, color),
++            caret_animation: unwrap_or_initial!(caret_animation, animation),
++            caret_shape: unwrap_or_initial!(caret_shape, shape),
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            let mut writer = SequenceWriter::new(dest, " ");
++            if *self.caret_color != caret_color::get_initial_specified_value() {
++                writer.item(self.caret_color)?;
++            }
++            if *self.caret_animation != caret_animation::get_initial_specified_value() {
++                writer.item(self.caret_animation)?;
++            }
++            if *self.caret_shape != caret_shape::get_initial_specified_value() {
++                writer.item(self.caret_shape)?;
++            }
++            if !writer.has_written() {
++                self.caret_color.to_css(dest)?;
++            }
++            Ok(())
++        }
++    }
++}
++
+ pub mod text_decoration {
+     pub use crate::properties::generated::shorthands::text_decoration::*;
+ 
+@@ -3463,6 +3567,19 @@ pub mod mask {
      use crate::properties::longhands::{mask_image, mask_size};
      use crate::values::specified::{Position, PositionComponent};
  
@@ -3791,7 +3953,7 @@ index 35c75eaf..4dcd4a70 100644
      pub fn parse_value(
          context: &ParserContext,
          input: &mut Parser,
-@@ -3507,12 +3567,7 @@ pub mod mask {
+@@ -3507,12 +3624,7 @@ pub mod mask {
                  try_parse_one!(context, input, repeat, mask_repeat::single_value::parse);
                  try_parse_one!(context, input, origin, mask_origin::single_value::parse);
                  try_parse_one!(context, input, clip, mask_clip::single_value::parse);
@@ -3806,7 +3968,7 @@ index 35c75eaf..4dcd4a70 100644
  
                  parsed -= 1;
 diff --git a/properties/shorthands.toml b/properties/shorthands.toml
-index 6b557411..e542caf2 100644
+index 6b557411..305423de 100644
 --- a/properties/shorthands.toml
 +++ b/properties/shorthands.toml
 @@ -19,19 +19,19 @@ rule_types_allowed = ["style", "keyframe", "page", "position-try"]
@@ -3984,7 +4146,20 @@ index 6b557411..e542caf2 100644
  [font-synthesis]
  servo_pref = "layout.css.font-synthesis.enabled"
  sub_properties = ["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position"]
-@@ -541,6 +554,7 @@ spec = "https://drafts.csswg.org/css-text-decor-3/#text-emphasis-property"
+@@ -534,6 +547,12 @@ sub_properties = ["text-box-trim", "text-box-edge"]
+ spec = "https://drafts.csswg.org/css-inline/#text-box-shorthand"
+ gecko_pref = "layout.css.text-box.enabled"
+ 
++# Snowlark patch (SNOWLARK-PATCHES.md 109): CSS UI 4 §5.2.4.
++[caret]
++engine = "servo"
++sub_properties = ["caret-color", "caret-animation", "caret-shape"]
++spec = "https://drafts.csswg.org/css-ui-4/#caret"
++
+ [text-emphasis]
+ servo_pref = "layout.css.text-emphasis.enabled"
+ sub_properties = ["text-emphasis-style", "text-emphasis-color"]
+@@ -541,6 +560,7 @@ spec = "https://drafts.csswg.org/css-text-decor-3/#text-emphasis-property"
  derive_serialize = true
  
  [text-wrap]
@@ -3992,7 +4167,7 @@ index 6b557411..e542caf2 100644
  sub_properties = ["text-wrap-mode", "text-wrap-style"]
  spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
  
-@@ -550,13 +564,12 @@ spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
+@@ -550,13 +570,12 @@ spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
  derive_value_info = false
  
  [-webkit-text-stroke]
@@ -5739,7 +5914,7 @@ index 33149544..7845f649 100644
              || self.transform_style == TransformStyle::Preserve3d
      }
 diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
-index 2c1ed975..1550dd67 100644
+index 2c1ed975..42b5a1d7 100644
 --- a/servo/selector_parser.rs
 +++ b/servo/selector_parser.rs
 @@ -50,6 +50,10 @@ pub enum PseudoElement {
@@ -5753,7 +5928,7 @@ index 2c1ed975..1550dd67 100644
  
      // Implemented pseudos. These pseudo elements are representing the
      // elements within an UA shadow DOM, and matching the elements with
-@@ -61,6 +65,59 @@ pub enum PseudoElement {
+@@ -61,6 +65,60 @@ pub enum PseudoElement {
      SliderThumb,
      SliderTrack,
      MozProgressBar,
@@ -5806,6 +5981,7 @@ index 2c1ed975..1550dd67 100644
 +    WebkitDatetimeEditMillisecondField,
 +    WebkitDatetimeEditAmpmField,
 +    WebkitDatetimeEditWeekField,
++    WebkitDateAndTimeValue,
 +    WebkitDetailsMarker,
 +    WebkitTextfieldDecorationContainer,
 +    WebkitResizer,
@@ -5813,7 +5989,7 @@ index 2c1ed975..1550dd67 100644
  
      // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
      ServoTextControlInnerContainer,
-@@ -78,6 +135,48 @@ pub enum PseudoElement {
+@@ -78,6 +136,49 @@ pub enum PseudoElement {
  /// The count of all pseudo-elements.
  pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
  
@@ -5847,6 +6023,7 @@ index 2c1ed975..1550dd67 100644
 +        ("-webkit-datetime-edit-millisecond-field", WebkitDatetimeEditMillisecondField),
 +        ("-webkit-datetime-edit-ampm-field", WebkitDatetimeEditAmpmField),
 +        ("-webkit-datetime-edit-week-field", WebkitDatetimeEditWeekField),
++        ("-webkit-date-and-time-value", WebkitDateAndTimeValue),
 +        ("-webkit-details-marker", WebkitDetailsMarker),
 +        ("-webkit-textfield-decoration-container", WebkitTextfieldDecorationContainer),
 +        ("-webkit-scrollbar", WebkitScrollbar),
@@ -5862,7 +6039,7 @@ index 2c1ed975..1550dd67 100644
  impl ToCss for PseudoElement {
      fn to_css<W>(&self, dest: &mut W) -> fmt::Result
      where
-@@ -93,6 +192,9 @@ impl ToCss for PseudoElement {
+@@ -93,6 +194,9 @@ impl ToCss for PseudoElement {
              Backdrop => "::backdrop",
              DetailsContent => "::details-content",
              Marker => "::marker",
@@ -5872,7 +6049,7 @@ index 2c1ed975..1550dd67 100644
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -100,6 +202,14 @@ impl ToCss for PseudoElement {
+@@ -100,6 +204,14 @@ impl ToCss for PseudoElement {
              SliderTrack => "::slider-track",
              SliderThumb => "::slider-thumb",
              MozProgressBar => "::-moz-progress-bar",
@@ -5887,7 +6064,7 @@ index 2c1ed975..1550dd67 100644
              ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
              ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
              ServoAnonymousBox => "::-servo-anonymous-box",
-@@ -108,6 +218,17 @@ impl ToCss for PseudoElement {
+@@ -108,6 +220,17 @@ impl ToCss for PseudoElement {
              ServoAnonymousTableRow => "::-servo-anonymous-table-row",
              ServoTableGrid => "::-servo-table-grid",
              ServoTableWrapper => "::-servo-table-wrapper",
@@ -5905,7 +6082,7 @@ index 2c1ed975..1550dd67 100644
          })
      }
  }
-@@ -116,6 +237,36 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
+@@ -116,6 +239,36 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
      fn parses_as_element_backed(&self) -> bool {
          matches!(self, Self::DetailsContent)
      }
@@ -5942,7 +6119,7 @@ index 2c1ed975..1550dd67 100644
  }
  
  /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
-@@ -137,7 +288,8 @@ impl PseudoElement {
+@@ -137,7 +290,8 @@ impl PseudoElement {
  
      /// An array of `None`, one per pseudo-element.
      pub fn pseudo_none_array<T>() -> [Option<T>; PSEUDO_COUNT] {
@@ -5952,7 +6129,7 @@ index 2c1ed975..1550dd67 100644
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -159,7 +311,17 @@ impl PseudoElement {
+@@ -159,7 +313,17 @@ impl PseudoElement {
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -5971,7 +6148,7 @@ index 2c1ed975..1550dd67 100644
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -254,12 +416,23 @@ impl PseudoElement {
+@@ -254,12 +418,23 @@ impl PseudoElement {
              | PseudoElement::ColorSwatch
              | PseudoElement::FileSelectorButton
              | PseudoElement::Marker
@@ -5995,7 +6172,7 @@ index 2c1ed975..1550dd67 100644
              | PseudoElement::ServoTextControlInnerContainer
              | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
              PseudoElement::ServoAnonymousBox
-@@ -268,6 +441,8 @@ impl PseudoElement {
+@@ -268,6 +443,8 @@ impl PseudoElement {
              | PseudoElement::ServoAnonymousTableRow
              | PseudoElement::ServoTableGrid
              | PseudoElement::ServoTableWrapper => PseudoElementCascadeType::Precomputed,
@@ -6004,7 +6181,7 @@ index 2c1ed975..1550dd67 100644
          }
      }
  
-@@ -292,7 +467,11 @@ impl PseudoElement {
+@@ -292,7 +469,11 @@ impl PseudoElement {
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -6017,7 +6194,7 @@ index 2c1ed975..1550dd67 100644
              _ => PropertyFlags::empty(),
          }
      }
-@@ -325,7 +504,16 @@ impl PseudoElement {
+@@ -325,7 +506,16 @@ impl PseudoElement {
      /// Whether this pseudo-element is the ::target-text pseudo.
      #[inline]
      pub fn is_target_text(&self) -> bool {
@@ -6035,7 +6212,7 @@ index 2c1ed975..1550dd67 100644
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -351,6 +539,14 @@ impl PseudoElement {
+@@ -351,6 +541,14 @@ impl PseudoElement {
                      | Self::SliderThumb
                      | Self::SliderTrack
                      | Self::MozProgressBar
@@ -6050,7 +6227,7 @@ index 2c1ed975..1550dd67 100644
                      | Self::ServoTextControlInnerContainer
                      | Self::ServoTextControlInnerEditor,
              )
-@@ -383,17 +579,21 @@ pub enum NonTSPseudoClass {
+@@ -383,17 +581,21 @@ pub enum NonTSPseudoClass {
      FocusWithin,
      FocusVisible,
      Fullscreen,
@@ -6072,7 +6249,7 @@ index 2c1ed975..1550dd67 100644
      MozTopmostModal,
      Open,
      Optional,
-@@ -409,6 +609,177 @@ pub enum NonTSPseudoClass {
+@@ -409,6 +611,177 @@ pub enum NonTSPseudoClass {
      UserValid,
      Valid,
      Visited,
@@ -6250,7 +6427,7 @@ index 2c1ed975..1550dd67 100644
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -419,9 +790,17 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
+@@ -419,9 +792,17 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
  
      #[inline]
      fn is_user_action_state(&self) -> bool {
@@ -6269,7 +6446,7 @@ index 2c1ed975..1550dd67 100644
          )
      }
  
-@@ -441,6 +820,15 @@ impl ToCss for NonTSPseudoClass {
+@@ -441,6 +822,15 @@ impl ToCss for NonTSPseudoClass {
              serialize_identifier(lang, dest)?;
              return dest.write_char(')');
          }
@@ -6285,7 +6462,7 @@ index 2c1ed975..1550dd67 100644
  
          dest.write_str(match *self {
              Self::Active => ":active",
-@@ -460,6 +848,7 @@ impl ToCss for NonTSPseudoClass {
+@@ -460,6 +850,7 @@ impl ToCss for NonTSPseudoClass {
              Self::FocusVisible => ":focus-visible",
              Self::FocusWithin => ":focus-within",
              Self::Fullscreen => ":fullscreen",
@@ -6293,7 +6470,7 @@ index 2c1ed975..1550dd67 100644
              Self::Hover => ":hover",
              Self::InRange => ":in-range",
              Self::Indeterminate => ":indeterminate",
-@@ -485,7 +874,7 @@ impl ToCss for NonTSPseudoClass {
+@@ -485,7 +876,7 @@ impl ToCss for NonTSPseudoClass {
              Self::UserValid => ":user-valid",
              Self::Valid => ":valid",
              Self::Visited => ":visited",
@@ -6302,7 +6479,7 @@ index 2c1ed975..1550dd67 100644
          })
      }
  }
-@@ -507,6 +896,7 @@ impl NonTSPseudoClass {
+@@ -507,6 +898,7 @@ impl NonTSPseudoClass {
              Self::FocusVisible => ElementState::FOCUSRING,
              Self::FocusWithin => ElementState::FOCUS_WITHIN,
              Self::Fullscreen => ElementState::FULLSCREEN,
@@ -6310,7 +6487,7 @@ index 2c1ed975..1550dd67 100644
              Self::Hover => ElementState::HOVER,
              Self::InRange => ElementState::INRANGE,
              Self::Indeterminate => ElementState::INDETERMINATE,
-@@ -531,9 +921,11 @@ impl NonTSPseudoClass {
+@@ -531,9 +923,11 @@ impl NonTSPseudoClass {
              Self::UserValid => ElementState::USER_VALID,
              Self::Valid => ElementState::VALID,
              Self::Visited => ElementState::VISITED,
@@ -6325,7 +6502,7 @@ index 2c1ed975..1550dd67 100644
          }
      }
  
-@@ -544,7 +936,8 @@ impl NonTSPseudoClass {
+@@ -544,7 +938,8 @@ impl NonTSPseudoClass {
  
      /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
      pub fn needs_cache_revalidation(&self) -> bool {
@@ -6335,7 +6512,7 @@ index 2c1ed975..1550dd67 100644
      }
  }
  
-@@ -567,6 +960,10 @@ pub struct ExtraMatchingData<'a> {
+@@ -567,6 +962,10 @@ pub struct ExtraMatchingData<'a> {
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -6346,7 +6523,7 @@ index 2c1ed975..1550dd67 100644
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -631,6 +1028,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -631,6 +1030,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "focus-visible" => NonTSPseudoClass::FocusVisible,
              "focus-within" => NonTSPseudoClass::FocusWithin,
              "fullscreen" => NonTSPseudoClass::Fullscreen,
@@ -6354,7 +6531,7 @@ index 2c1ed975..1550dd67 100644
              "hover" => NonTSPseudoClass::Hover,
              "in-range" => NonTSPseudoClass::InRange,
              "indeterminate" => NonTSPseudoClass::Indeterminate,
-@@ -650,6 +1048,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -650,6 +1050,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
              "visited" => NonTSPseudoClass::Visited,
@@ -6366,7 +6543,7 @@ index 2c1ed975..1550dd67 100644
              "-moz-inert" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -677,7 +1080,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -677,7 +1082,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  NonTSPseudoClass::ServoNonZeroBorder
              },
@@ -6378,7 +6555,7 @@ index 2c1ed975..1550dd67 100644
          };
  
          Ok(pseudo_class)
-@@ -693,6 +1099,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -693,6 +1101,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "lang" if !after_part => {
                  NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
              },
@@ -6388,7 +6565,7 @@ index 2c1ed975..1550dd67 100644
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-@@ -714,6 +1123,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -714,6 +1125,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -6398,7 +6575,7 @@ index 2c1ed975..1550dd67 100644
              "details-content" => DetailsContent,
              "color-swatch" => ColorSwatch,
              "placeholder" => Placeholder,
-@@ -733,6 +1145,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -733,6 +1147,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "slider-thumb" => SliderThumb,
              "slider-track" => SliderTrack,
              "-moz-progress-bar" => MozProgressBar,
@@ -6413,7 +6590,7 @@ index 2c1ed975..1550dd67 100644
              "-servo-anonymous-box" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,7 +1189,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -769,7 +1191,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  ServoTableWrapper
              },
@@ -9117,7 +9294,7 @@ index 7af1010b..c6f7cc23 100644
          })
      }
 diff --git a/values/computed/mod.rs b/values/computed/mod.rs
-index 66b963a2..4250aa45 100644
+index 66b963a2..b59379df 100644
 --- a/values/computed/mod.rs
 +++ b/values/computed/mod.rs
 @@ -57,12 +57,14 @@ pub use self::animation::{
@@ -9154,6 +9331,15 @@ index 66b963a2..4250aa45 100644
  pub use self::text::{
      TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify,
  };
+@@ -141,7 +145,7 @@ pub use self::tree_counting::TreeCountingResult;
+ #[cfg(feature = "gecko")]
+ pub use self::ui::CursorImage;
+ pub use self::ui::{
+-    BoolInteger, Cursor, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
++    BoolInteger, CaretAnimation, CaretShape, Cursor, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
+     ScrollbarColor, ScrollbarWidth, UserFocus, UserSelect, WindowDragging, WindowShadow,
+ };
+ pub use super::specified::TextTransform;
 @@ -158,6 +162,7 @@ pub mod border;
  #[path = "box.rs"]
  pub mod box_;
@@ -9183,6 +9369,19 @@ index f423716f..9c88e124 100644
 +/// Snowlark patch (SNOWLARK-PATCHES.md 83): the computed value of `text-size-adjust`.
 +pub type TextSizeAdjust =
 +    crate::values::generics::text::GenericTextSizeAdjust<crate::values::computed::NonNegativePercentage>;
+diff --git a/values/computed/ui.rs b/values/computed/ui.rs
+index 180c2067..304f9d6c 100644
+--- a/values/computed/ui.rs
++++ b/values/computed/ui.rs
+@@ -10,7 +10,7 @@ use crate::values::computed::image::Image;
+ use crate::values::generics::ui as generics;
+ 
+ pub use crate::values::specified::ui::{
+-    BoolInteger, CursorKind, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
++    BoolInteger, CaretAnimation, CaretShape, CursorKind, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
+     ScrollbarWidth, UserFocus, UserSelect, WindowDragging, WindowShadow,
+ };
+ 
 diff --git a/values/generics/animation.rs b/values/generics/animation.rs
 index 4217c9f1..2311e9dc 100644
 --- a/values/generics/animation.rs
@@ -11382,7 +11581,7 @@ index 3be1ecfc..1110e170 100644
          match input
              .try_parse(|i| NonNegativeLengthPercentage::parse_quirky(context, i, allow_quirks))
 diff --git a/values/specified/mod.rs b/values/specified/mod.rs
-index b745e2e6..173d2510 100644
+index b745e2e6..e173a3ef 100644
 --- a/values/specified/mod.rs
 +++ b/values/specified/mod.rs
 @@ -36,7 +36,7 @@ pub use self::animation::{
@@ -11421,6 +11620,15 @@ index b745e2e6..173d2510 100644
  pub use self::text::{
      TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify, TextTransform,
  };
+@@ -133,7 +137,7 @@ pub use self::tree_counting::TreeCountingFunction;
+ #[cfg(feature = "gecko")]
+ pub use self::ui::CursorImage;
+ pub use self::ui::{
+-    BoolInteger, Cursor, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
++    BoolInteger, CaretAnimation, CaretShape, Cursor, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
+     ScrollbarColor, ScrollbarWidth, UserFocus, UserSelect, WindowDragging, WindowShadow,
+ };
+ pub use super::generics::grid::GridTemplateComponent as GenericGridTemplateComponent;
 diff --git a/values/specified/random.rs b/values/specified/random.rs
 index 40d26145..173290f5 100644
 --- a/values/specified/random.rs
@@ -11604,10 +11812,95 @@ index 34b308b9..7d4d4998 100644
  
  /// The specified value of `transform-box`.
 diff --git a/values/specified/ui.rs b/values/specified/ui.rs
-index c62b36d3..52c60ac3 100644
+index c62b36d3..c59ca1f2 100644
 --- a/values/specified/ui.rs
 +++ b/values/specified/ui.rs
-@@ -274,22 +274,20 @@ pub enum MozTheme {
+@@ -162,6 +162,60 @@ pub enum UserSelect {
+     All,
+ }
+ 
++/// Snowlark patch: the values of `caret-shape`.
++///
++/// https://drafts.csswg.org/css-ui-4/#caret-shape
++#[allow(missing_docs)]
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Eq,
++    FromPrimitive,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
++pub enum CaretShape {
++    Auto,
++    Bar,
++    Block,
++    Underscore,
++}
++
++/// Snowlark patch: the values of `caret-animation`.
++///
++/// https://drafts.csswg.org/css-ui-4/#caret-animation
++#[allow(missing_docs)]
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Eq,
++    FromPrimitive,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
++pub enum CaretAnimation {
++    Auto,
++    Manual,
++}
++
+ /// The keywords allowed in the Cursor property.
+ ///
+ /// https://drafts.csswg.org/css-ui-4/#propdef-cursor
+@@ -200,9 +254,9 @@ pub enum CursorKind {
+     Move,
+     NoDrop,
+     NotAllowed,
+-    #[parse(aliases = "-moz-grab")]
++    #[parse(aliases = "-moz-grab,-webkit-grab")]
+     Grab,
+-    #[parse(aliases = "-moz-grabbing")]
++    #[parse(aliases = "-moz-grabbing,-webkit-grabbing")]
+     Grabbing,
+     EResize,
+     NResize,
+@@ -219,9 +273,9 @@ pub enum CursorKind {
+     ColResize,
+     RowResize,
+     AllScroll,
+-    #[parse(aliases = "-moz-zoom-in")]
++    #[parse(aliases = "-moz-zoom-in,-webkit-zoom-in")]
+     ZoomIn,
+-    #[parse(aliases = "-moz-zoom-out")]
++    #[parse(aliases = "-moz-zoom-out,-webkit-zoom-out")]
+     ZoomOut,
+     Auto,
+ }
+@@ -274,22 +328,20 @@ pub enum MozTheme {
  pub enum PointerEvents {
      Auto,
      None,

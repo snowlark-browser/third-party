@@ -12,7 +12,7 @@ CSS engine of Servo and Firefox, with changes for Snowlark.
 
 ## Contents
 
-- The complete source of the `stylo` crate as it is built into Snowlark (source revision 9a3adf932dc8), including the
+- The complete source of the `stylo` crate as it is built into Snowlark (source revision 83e7cc37d9ac), including the
   files that are unchanged from the release.
 - `CHANGES.diff`: every change from the unmodified release to this source, as one diff.
 - `SNOWLARK-PATCHES.md`: the list of changes with the reason for each. In the source, each change
@@ -667,6 +667,20 @@ The other Stylo crates Snowlark uses (`selectors`, `stylo_atoms`, `stylo_dom`, `
    is attr()-tainted when its conditions read attr()-tainted values. Media features and container style
    queries refuse `random()` (csswg-drafts 10982; `contains_random_function`), and the `property-scoped`
    random key of an alias is its property's.
+109. **CSS UI 4 carets and legacy UI names** (`values/specified/ui.rs`, `values/computed/ui.rs`, the
+   `mod.rs` re-exports, `properties/longhands.toml`, `properties/shorthands.toml`,
+   `properties/shorthands.rs`, `properties/data.py`, `servo/selector_parser.rs`): the `caret-shape`
+   (`auto | bar | block | underscore`) and `caret-animation` (`auto | manual`) longhands, inherited, and
+   the `caret` shorthand (`<'caret-color'> || <'caret-animation'> || <'caret-shape'>`, serialized
+   without its initial values); `cursor`'s legacy `-webkit-grab`, `-webkit-grabbing`, `-webkit-zoom-in`
+   and `-webkit-zoom-out` as aliases of the standard keywords (beside the `-moz-` ones); and
+   `::-webkit-date-and-time-value` among the named `::-webkit-` parts, so that `@supports selector()`
+   accepts it.
+110. **`lh` with `line-height: normal`** (`font_metrics.rs`, `device/servo.rs` `calc_line_height`,
+   `device/gecko.rs`): `FontMetrics::normal_line_height`, which the embedder's provider fills with the
+   first available font's ascent, descent and line gap, is what `normal` resolves to for the `lh` and
+   `rlh` units (CSS Values 4 §6.1.1); without it 1.2em. Upstream resolved `normal` to 0, so
+   `height: 1lh` collapsed a box whenever its line height was `normal`.
 
 To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 still lacks, and run `cargo test -p snowlark-style`.
