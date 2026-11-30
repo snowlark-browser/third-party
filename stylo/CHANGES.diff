@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..f231f016
+index 00000000..0078868f
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,698 @@
+@@ -0,0 +1,720 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1079,6 +1079,28 @@ index 00000000..f231f016
 +   `rlh` units (CSS Values 4 §6.1.1); without it 1.2em. Upstream resolved `normal` to 0, so
 +   `height: 1lh` collapsed a box whenever its line height was `normal`.
 +
++111. **Selectors the servo build left out** (`servo/selector_parser.rs`, `stylist.rs`, `dom.rs`,
++   `selector_map.rs`, `invalidation/element/state_and_attributes.rs`): `:-webkit-any()` is `:is()` under
++   its compat name (`is_is_alias`); `:lang()` and `:dir()` may follow `::part()` (CSS Shadow Parts 1 §4);
++   `:host-context()` (CSS Scoping 1 §3.2, the selectors patch in `vendor/selectors`): a rule with it in
++   its subject compound sets `CascadeData::any_host_context_rule`, and `TElement::each_host_context_rule_data`
++   (the embedder lists the shadow trees that have such rules) lets the changes of any element, the host's
++   ancestors among them, consult those trees' invalidation maps in `state_and_attributes.rs`. Only a
++   `:host-context()` at the top level of the selector counts (not one inside `:is()` or `:not()`); it is not put in a
++   rule bucket. `CascadeData::any_host_has_rule` (a `:host` and a `:has()` in a selector) is for the embedder, which restyles
++   the host when its shadow tree changes.
++112. **Script animations on `::before` and `::after`** (Web Animations 1 §5.4, `dom.rs`, `matching.rs`):
++   `TElement::script_animation_rule_for_pseudo` (default `None`) is called from the servo
++   `process_animations_for_pseudo`; when it returns a block, that block (the CSS animations' values with
++   the script effects composited over them) takes the place of the pseudo-element's CSS animation
++   declarations at the Animations level.
++113. **`mask-clip` and `mask-origin` boxes in the servo build** (CSS Masking 1 §7.4-7.5;
++   `values/specified/background.rs`, `properties/shorthands.rs`, `properties/mod.rs`): `fill-box`,
++   `stroke-box`, `view-box` and `no-clip` lose their gecko-only lines (still refused by
++   `background-clip` and `background-origin`), the `mask` shorthand serializes `no-clip` as gecko does,
++   and `-webkit-mask-clip` / `-webkit-mask-origin` also take the legacy `border`, `padding` and
++   `content` (`parse_legacy_webkit_mask_box`). snowlark-layout paints `no-clip` unclipped.
++
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
 diff --git a/color/mix.rs b/color/mix.rs
@@ -1588,10 +1610,10 @@ index 69dc37b6..abbe3220 100644
 +    }
 +}
 diff --git a/dom.rs b/dom.rs
-index bf28e55c..9d52ba0b 100644
+index bf28e55c..da84c90a 100644
 --- a/dom.rs
 +++ b/dom.rs
-@@ -530,6 +530,25 @@ pub trait TElement:
+@@ -530,6 +530,41 @@ pub trait TElement:
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>>;
  
@@ -1614,10 +1636,43 @@ index bf28e55c..9d52ba0b 100644
 +        false
 +    }
 +
++    /// Snowlark patch: the Animations-level declarations of this element's pseudo-element `pseudo`
++    /// (its new style `style`; the originating element's new style `primary`) when a script
++    /// animation (Web Animations) targets it: the CSS animations' values with the script effects
++    /// composited over them, their keyframes computed against `style`. `None` when no script
++    /// animation targets the pseudo-element (its CSS animations' declarations apply as they are).
++    #[cfg(feature = "servo")]
++    fn script_animation_rule_for_pseudo(
++        &self,
++        _context: &mut crate::context::StyleContext<Self>,
++        _pseudo: &crate::selector_parser::PseudoElement,
++        _style: &Arc<ComputedValues>,
++        _primary: &crate::style_resolver::PrimaryStyle,
++    ) -> Option<Option<Arc<Locked<PropertyDeclarationBlock>>>> {
++        None
++    }
++
      /// Get this element's state, for non-tree-structural pseudos.
      fn state(&self) -> ElementState;
  
-@@ -927,6 +946,14 @@ pub trait TElement:
+@@ -806,6 +841,16 @@ pub trait TElement:
+         cur
+     }
+ 
++    /// Snowlark patch: calls `f` with the style data and host of each shadow tree that has a rule
++    /// with `:host-context()` in its subject compound. The embedder knows the shadow trees; an
++    /// element's changes reach those rules through their invalidation maps.
++    fn each_host_context_rule_data<'a, F>(&self, _f: F)
++    where
++        Self: 'a,
++        F: FnMut(&'a CascadeData, Self),
++    {
++    }
++
+     /// Executes the callback for each applicable style rule data which isn't
+     /// the main document's data (which stores UA / author rules).
+     ///
+@@ -927,6 +972,14 @@ pub trait TElement:
          V: Push<ApplicableDeclarationBlock<'a>>,
          Self: 'a;
  
@@ -1837,8 +1892,47 @@ index 75018c56..16705b2c 100644
              script_percent_scale_down: None,
              script_script_percent_scale_down: None,
          }
+diff --git a/invalidation/element/element_wrapper.rs b/invalidation/element/element_wrapper.rs
+index 06046692..547596c3 100644
+--- a/invalidation/element/element_wrapper.rs
++++ b/invalidation/element/element_wrapper.rs
+@@ -339,6 +339,11 @@ where
+         Some(Self::new(child, self.snapshots))
+     }
+ 
++    fn first_element_child_for_has(&self, in_shadow_scope: bool) -> Option<Self> {
++        let child = self.element.first_element_child_for_has(in_shadow_scope)?;
++        Some(Self::new(child, self.snapshots))
++    }
++
+     #[inline]
+     fn is_html_element_in_html_document(&self) -> bool {
+         self.element.is_html_element_in_html_document()
+diff --git a/invalidation/element/state_and_attributes.rs b/invalidation/element/state_and_attributes.rs
+index be39c844..64fe69bf 100644
+--- a/invalidation/element/state_and_attributes.rs
++++ b/invalidation/element/state_and_attributes.rs
+@@ -398,6 +398,18 @@ where
+                 collector.collect_dependencies_in_invalidation_map(data.invalidation_map());
+             }
+ 
++            // Snowlark patch: `:host-context()` rules of any shadow tree depend on the changes of
++            // the host's ancestors, which `each_applicable_non_document_style_rule_data` does not
++            // reach (CSS Scoping 1 §3.2).
++            let mut host_context_datas = SmallVec::<[_; 3]>::new();
++            element.each_host_context_rule_data(|data, host| {
++                host_context_datas.push((data, host.opaque()))
++            });
++            for &(data, ref host) in &host_context_datas {
++                collector.matching_context.current_host = Some(*host);
++                collector.collect_dependencies_in_invalidation_map(data.invalidation_map());
++            }
++
+             collector.invalidates_self
+         };
+ 
 diff --git a/matching.rs b/matching.rs
-index a6335e94..bc2bd941 100644
+index a6335e94..3894d59a 100644
 --- a/matching.rs
 +++ b/matching.rs
 @@ -547,37 +547,36 @@ trait PrivateMatchMethods: TElement {
@@ -1889,7 +1983,31 @@ index a6335e94..bc2bd941 100644
                  &mut rule_node,
              );
  
-@@ -747,10 +746,20 @@ trait PrivateMatchMethods: TElement {
+@@ -644,11 +643,22 @@ trait PrivateMatchMethods: TElement {
+             Some(pseudo_element.clone()),
+         );
+ 
+-        let declarations = context.shared.animations.get_all_declarations(
++        // Snowlark patch: script animations targeting the pseudo-element composite over its CSS
++        // animations.
++        let script = self.script_animation_rule_for_pseudo(
++            context,
++            &pseudo_element,
++            &style,
++            &new_resolved_styles.primary,
++        );
++        let mut declarations = context.shared.animations.get_all_declarations(
+             &key,
+             context.shared.current_time_for_animations,
+             self.as_node().owner_doc().shared_lock(),
+         );
++        if let Some(script) = script {
++            declarations.animations = script;
++        }
+         if declarations.is_empty() {
+             return;
+         }
+@@ -747,10 +757,20 @@ trait PrivateMatchMethods: TElement {
                  PseudoElementResolution::IfApplicable,
              );
  
@@ -1911,7 +2029,7 @@ index a6335e94..bc2bd941 100644
                  &mut resolver,
              );
          }
-@@ -761,6 +770,15 @@ trait PrivateMatchMethods: TElement {
+@@ -761,6 +781,15 @@ trait PrivateMatchMethods: TElement {
              old_values.as_ref(),
              after_change_style.as_ref().unwrap_or(new_values),
          );
@@ -3583,10 +3701,10 @@ index 1a78e05f..0794ab39 100644
  struct = "xul"
  engine = "gecko"
 diff --git a/properties/mod.rs b/properties/mod.rs
-index 9bb53f65..de967459 100644
+index 9bb53f65..e2b310dd 100644
 --- a/properties/mod.rs
 +++ b/properties/mod.rs
-@@ -49,6 +49,16 @@ use style_traits::{
+@@ -49,6 +49,60 @@ use style_traits::{
  };
  use thin_vec::ThinVec;
  
@@ -3600,11 +3718,71 @@ index 9bb53f65..de967459 100644
 +    matches!(value, V::Add | V::Subtract | V::Intersect | V::Exclude)
 +}
 +
++/// `-webkit-mask-clip` or `-webkit-mask-origin` (`longhand` is `mask-clip` or `mask-origin`): a
++/// list of the longhand's own values and the legacy keywords `border`, `padding` and `content`,
++/// the `-box` values they name (Snowlark).
++#[cfg(feature = "servo")]
++fn parse_legacy_webkit_mask_box(
++    context: &ParserContext,
++    input: &mut Parser,
++    longhand: LonghandId,
++) -> Result<PropertyDeclaration, ParseError> {
++    use crate::values::specified::background::{BackgroundClip, BackgroundOrigin};
++    fn legacy(input: &mut Parser) -> Result<BackgroundOrigin, ParseError> {
++        let ident = input.expect_ident()?;
++        Ok(match_ignore_ascii_case! { ident,
++            "border" => BackgroundOrigin::BorderBox,
++            "padding" => BackgroundOrigin::PaddingBox,
++            "content" => BackgroundOrigin::ContentBox,
++            _ => return Err(ParseError::custom(
++                style_traits::StyleParseErrorKind::UnspecifiedError,
++            )),
++        })
++    }
++    if longhand == LonghandId::MaskClip {
++        let list = input.parse_comma_separated(|input| {
++            if let Ok(v) = input.try_parse(legacy) {
++                return Ok(BackgroundClip::from(v));
++            }
++            longhands::mask_clip::single_value::parse(context, input)
++        })?;
++        Ok(PropertyDeclaration::MaskClip(
++            longhands::mask_clip::SpecifiedValue(list.into()),
++        ))
++    } else {
++        let list = input.parse_comma_separated(|input| {
++            if let Ok(v) = input.try_parse(legacy) {
++                return Ok(v);
++            }
++            longhands::mask_origin::single_value::parse(context, input)
++        })?;
++        Ok(PropertyDeclaration::MaskOrigin(
++            longhands::mask_origin::SpecifiedValue(list.into()),
++        ))
++    }
++}
++
  bitflags! {
      /// A set of flags for properties.
      #[derive(Clone, Copy)]
-@@ -988,6 +998,18 @@ impl PropertyDeclaration {
+@@ -986,8 +1040,34 @@ impl PropertyDeclaration {
+                         input,
+                         &start,
                          |declarations, input| {
++                            // Snowlark: `-webkit-mask-clip` and `-webkit-mask-origin` also take
++                            // the legacy `border`, `padding` and `content` (what pages written for
++                            // WebKit set).
++                            #[cfg(feature = "servo")]
++                            let decl = match non_custom_id.as_alias() {
++                                Some(AliasId::WebkitMaskClip | AliasId::WebkitMaskOrigin) => input
++                                    .parse_entirely(|input| {
++                                        parse_legacy_webkit_mask_box(context, input, longhand_id)
++                                    })?,
++                                _ => input.parse_entirely(|input| {
++                                    longhand_id.parse_value(context, input)
++                                })?,
++                            };
++                            #[cfg(not(feature = "servo"))]
                              let decl = input
                                  .parse_entirely(|input| longhand_id.parse_value(context, input))?;
 +                            // Snowlark: the legacy `<composite-style>` operators are values of
@@ -3702,7 +3880,7 @@ index 7aa338f4..91473d8b 100644
              self.visited_style,
              % for style_struct in data.active_style_structs():
 diff --git a/properties/shorthands.rs b/properties/shorthands.rs
-index 35c75eaf..8693b0c7 100644
+index 35c75eaf..d7bc9c73 100644
 --- a/properties/shorthands.rs
 +++ b/properties/shorthands.rs
 @@ -542,7 +542,7 @@ pub mod border {
@@ -3967,6 +4145,28 @@ index 35c75eaf..8693b0c7 100644
                  try_parse_one!(context, input, mode, mask_mode::single_value::parse);
  
                  parsed -= 1;
+@@ -3682,18 +3794,9 @@ pub mod mask {
+                     writer.item(repeat)?;
+                 }
+ 
+-                #[cfg(feature = "gecko")]
+-                {
+-                    if has_origin || (has_clip && *clip != Clip::NoClip) {
+-                        writer.item(origin)?;
+-                    }
+-                }
+-
+-                #[cfg(feature = "servo")]
+-                {
+-                    if has_origin || has_clip {
+-                        writer.item(origin)?;
+-                    }
++                // Snowlark patch: `no-clip` in the servo build too, serialized as gecko does.
++                if has_origin || (has_clip && *clip != Clip::NoClip) {
++                    writer.item(origin)?;
+                 }
+ 
+                 if has_clip && *clip != From::from(*origin) {
 diff --git a/properties/shorthands.toml b/properties/shorthands.toml
 index 6b557411..305423de 100644
 --- a/properties/shorthands.toml
@@ -4990,6 +5190,22 @@ index 0b1cd33f..27205a6d 100644
      }
  
      /// Return an immutable reference to the `Option<T>` that this thread owns.
+diff --git a/selector_map.rs b/selector_map.rs
+index d5cb851d..3edc4df3 100644
+--- a/selector_map.rs
++++ b/selector_map.rs
+@@ -843,6 +843,11 @@ fn specific_bucket_for<'a>(
+                 /* nested = */ true,
+             )
+         },
++        // Snowlark patch: the argument may match any flat tree ancestor of the host: no bucket.
++        Component::HostContext(..) => {
++            *bucket_matches = BucketMatches::Unknown;
++            Bucket::Universal
++        },
+         Component::Host(ref selector) => {
+             // Even tho we bucket shadow host rules in shadow trees, this rule could be in the
+             // document.
 diff --git a/servo/animation.rs b/servo/animation.rs
 index a5bf56c1..ee17f0ee 100644
 --- a/servo/animation.rs
@@ -5914,7 +6130,7 @@ index 33149544..7845f649 100644
              || self.transform_style == TransformStyle::Preserve3d
      }
 diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
-index 2c1ed975..42b5a1d7 100644
+index 2c1ed975..8d9f3491 100644
 --- a/servo/selector_parser.rs
 +++ b/servo/selector_parser.rs
 @@ -50,6 +50,10 @@ pub enum PseudoElement {
@@ -6523,7 +6739,21 @@ index 2c1ed975..42b5a1d7 100644
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -631,6 +1030,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -597,6 +996,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+         true
+     }
+ 
++    // Snowlark patch: `:-webkit-any()` is the compat name of `:is()` (Selectors 4 §compat); upstream's
++    // servo build had no alias, so a rule using it was dropped as invalid.
++    #[inline]
++    fn is_is_alias(&self, function: &str) -> bool {
++        function.eq_ignore_ascii_case("-webkit-any")
++    }
++
+     #[inline]
+     fn parse_has(&self) -> bool {
+         crate::pref!("layout.css.has-selector.enabled")
+@@ -631,6 +1037,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "focus-visible" => NonTSPseudoClass::FocusVisible,
              "focus-within" => NonTSPseudoClass::FocusWithin,
              "fullscreen" => NonTSPseudoClass::Fullscreen,
@@ -6531,7 +6761,7 @@ index 2c1ed975..42b5a1d7 100644
              "hover" => NonTSPseudoClass::Hover,
              "in-range" => NonTSPseudoClass::InRange,
              "indeterminate" => NonTSPseudoClass::Indeterminate,
-@@ -650,6 +1050,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -650,6 +1057,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
              "visited" => NonTSPseudoClass::Visited,
@@ -6543,7 +6773,7 @@ index 2c1ed975..42b5a1d7 100644
              "-moz-inert" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -677,7 +1082,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -677,7 +1089,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  NonTSPseudoClass::ServoNonZeroBorder
              },
@@ -6555,17 +6785,27 @@ index 2c1ed975..42b5a1d7 100644
          };
  
          Ok(pseudo_class)
-@@ -693,6 +1101,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
-             "lang" if !after_part => {
+@@ -687,12 +1102,17 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+         &self,
+         name: &str,
+         parser: &mut CssParser<'i>,
+-        after_part: bool,
++        _after_part: bool,
+     ) -> Result<NonTSPseudoClass, ParseError> {
+         let pseudo_class = match_ignore_ascii_case! { &name,
+-            "lang" if !after_part => {
++            // Snowlark patch: `:lang()` and `:dir()` may follow `::part()` (CSS Shadow Parts 1 §4,
++            // Selectors 4 §10); upstream refused them there.
++            "lang" => {
                  NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
              },
-+            "dir" if !after_part => {
++            "dir" => {
 +                NonTSPseudoClass::Dir(parser.expect_ident()?.as_ref().into())
 +            },
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-@@ -714,6 +1125,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -714,6 +1134,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -6575,7 +6815,7 @@ index 2c1ed975..42b5a1d7 100644
              "details-content" => DetailsContent,
              "color-swatch" => ColorSwatch,
              "placeholder" => Placeholder,
-@@ -733,6 +1147,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -733,6 +1156,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "slider-thumb" => SliderThumb,
              "slider-track" => SliderTrack,
              "-moz-progress-bar" => MozProgressBar,
@@ -6590,7 +6830,7 @@ index 2c1ed975..42b5a1d7 100644
              "-servo-anonymous-box" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,7 +1191,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -769,7 +1200,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  ServoTableWrapper
              },
@@ -7362,7 +7602,7 @@ index 9971f71e..c9572b20 100644
  
  /// supports_condition | declaration
 diff --git a/stylist.rs b/stylist.rs
-index 94952df7..6d2ff9a4 100644
+index 94952df7..d0bf3e88 100644
 --- a/stylist.rs
 +++ b/stylist.rs
 @@ -1360,6 +1360,7 @@ impl Stylist {
@@ -7501,7 +7741,50 @@ index 94952df7..6d2ff9a4 100644
      Cached(usize),
  }
  // Should be safe, only mutated through mutable methods in `Stylist`.
-@@ -3981,6 +4068,27 @@ impl CascadeData {
+@@ -3375,6 +3462,16 @@ pub struct CascadeData {
+     /// containing style scopes starting from the closest assigned slot.
+     slotted_rules: Option<Box<ElementAndPseudoRules>>,
+ 
++    /// Snowlark patch: whether a rule here has `:host-context()` in its subject compound. Such a
++    /// rule depends on the host's ancestors, which are outside this scope, so their changes
++    /// consult this data's invalidation map (`TElement::each_host_context_rule_data`).
++    host_context_rules: bool,
++
++    /// Snowlark patch: whether a rule here has `:host` and `:has()` in its subject compound:
++    /// `:host:has(S)` looks into this shadow tree, and the embedder restyles the host when it
++    /// changes.
++    host_has_rules: bool,
++
+     /// The data coming from ::part() pseudo-element rules.
+     ///
+     /// We need to store them separately because an element needs to match
+@@ -3528,6 +3625,8 @@ impl CascadeData {
+             normal_rules: ElementAndPseudoRules::default(),
+             featureless_host_rules: None,
+             slotted_rules: None,
++            host_context_rules: false,
++            host_has_rules: false,
+             part_rules: None,
+             invalidation_map: InvalidationMap::new(),
+             relative_selector_invalidation_map: InvalidationMap::new(),
+@@ -3756,6 +3855,16 @@ impl CascadeData {
+             .and_then(|d| d.rules(pseudo_elements))
+     }
+ 
++    /// Whether a rule in this scope has `:host` and `:has()` in its subject compound.
++    pub fn any_host_has_rule(&self) -> bool {
++        self.host_has_rules
++    }
++
++    /// Whether a rule in this scope has `:host-context()` in its subject compound.
++    pub fn any_host_context_rule(&self) -> bool {
++        self.host_context_rules
++    }
++
+     /// Whether there's any ::slotted rule that could match in this scope.
+     pub fn any_slotted_rule(&self) -> bool {
+         self.slotted_rules.is_some()
+@@ -3981,6 +4090,27 @@ impl CascadeData {
                  {
                      continue;
                  }
@@ -7529,7 +7812,27 @@ index 94952df7..6d2ff9a4 100644
              }
  
              debug_assert!(
-@@ -4476,6 +4584,14 @@ impl CascadeData {
+@@ -4080,6 +4210,19 @@ impl CascadeData {
+                     .containing_scope_rule_state
+                     .matches_shadow_host
+                     == ScopeMatchesShadowHost::Yes;
++                // (anywhere in the selector: the host may be the non-subject of the rule)
++                if rule
++                    .selector
++                    .iter_raw_match_order()
++                    .any(|c| matches!(c, Component::HostContext(..)))
++                {
++                    self.host_context_rules = true;
++                }
++                if rule.selector.iter_raw_match_order().any(|c| matches!(c, Component::Has(..)))
++                    && rule.selector.iter_raw_match_order().any(|c| c.is_host())
++                {
++                    self.host_has_rules = true;
++                }
+                 let matches_featureless_host_only = match rule
+                     .selector
+                     .matches_featureless_host(scope_matches_shadow_host)
+@@ -4476,6 +4619,14 @@ impl CascadeData {
                                  | ImplicitScopeRoot::DocumentElement => {
                                      StylistImplicitScopeRoot::Normal(root)
                                  },
@@ -7544,7 +7847,7 @@ index 94952df7..6d2ff9a4 100644
                                  ImplicitScopeRoot::ShadowHost(_)
                                  | ImplicitScopeRoot::InShadowTree(_) => {
                                      // Style data can be shared between shadow trees, so we must
-@@ -5120,6 +5236,65 @@ impl Rule {
+@@ -5120,6 +5271,65 @@ impl Rule {
          (element, selector.iter_from(offset))
      }
  
@@ -7610,7 +7913,7 @@ index 94952df7..6d2ff9a4 100644
      /// Tests a given element against our selector.
      #[inline(always)]
      pub fn matches_selector<E: TElement>(
-@@ -5133,6 +5308,12 @@ impl Rule {
+@@ -5133,6 +5343,12 @@ impl Rule {
          {
              return false;
          }
@@ -10124,10 +10427,25 @@ index 3547a5d9..e263614e 100644
          {
              return Ok(Self::auto());
 diff --git a/values/specified/background.rs b/values/specified/background.rs
-index 387ed21f..90ea1ce6 100644
+index 387ed21f..45aadd27 100644
 --- a/values/specified/background.rs
 +++ b/values/specified/background.rs
-@@ -214,7 +214,6 @@ pub enum BackgroundClip {
+@@ -200,21 +200,17 @@ pub enum BackgroundClip {
+     // TODO(emilio): We should expose the svg values in SpecifiedValueInfo or so but only for
+     // mask-clip... Maybe we need a newtype thing, or to rejigger the painting code / storage
+     // further.
+-    #[cfg(feature = "gecko")]
++    // Snowlark patch: the SVG boxes and `no-clip` in the servo build too (CSS Masking 1 §7.5).
+     #[value_info(skip)]
+     FillBox,
+-    #[cfg(feature = "gecko")]
+     #[value_info(skip)]
+     StrokeBox,
+-    #[cfg(feature = "gecko")]
+     #[value_info(skip)]
+     ViewBox,
+-    #[cfg(feature = "gecko")]
+     #[value_info(skip)]
      NoClip,
      // TODO: text and border-area are supposed to combine in backgrounds-4...
      #[parse(condition = "background_clip_text_enabled")]
@@ -10135,7 +10453,56 @@ index 387ed21f..90ea1ce6 100644
      Text,
      #[parse(condition = "background_clip_border_area_enabled")]
      #[value_info(skip)]
-@@ -369,6 +368,6 @@ impl From<BackgroundOrigin> for BackgroundClip {
+@@ -237,13 +233,9 @@ impl BackgroundClip {
+             Self::BorderBox => ClipValidity::BOTH,
+             Self::PaddingBox => ClipValidity::BOTH,
+             Self::ContentBox => ClipValidity::BOTH,
+-            #[cfg(feature = "gecko")]
+             Self::FillBox => ClipValidity::MASK,
+-            #[cfg(feature = "gecko")]
+             Self::StrokeBox => ClipValidity::MASK,
+-            #[cfg(feature = "gecko")]
+             Self::ViewBox => ClipValidity::MASK,
+-            #[cfg(feature = "gecko")]
+             Self::NoClip => ClipValidity::MASK,
+             Self::Text => ClipValidity::BACKGROUND,
+             Self::BorderArea => ClipValidity::BACKGROUND,
+@@ -301,13 +293,11 @@ pub enum BackgroundOrigin {
+     PaddingBox,
+     ContentBox,
+     // TODO(emilio): Same caveat as BackgroundClip regarding SpecifiedValueInfo.
+-    #[cfg(feature = "gecko")]
++    // Snowlark patch: the SVG boxes in the servo build too (CSS Masking 1 §7.4).
+     #[value_info(skip)]
+     FillBox,
+-    #[cfg(feature = "gecko")]
+     #[value_info(skip)]
+     StrokeBox,
+-    #[cfg(feature = "gecko")]
+     #[value_info(skip)]
+     ViewBox,
+ }
+@@ -320,7 +310,6 @@ impl BackgroundOrigin {
+         input: &mut Parser,
+     ) -> Result<Self, ParseError> {
+         let origin = Self::parse(input)?;
+-        #[cfg(feature = "gecko")]
+         if matches!(origin, Self::FillBox | Self::StrokeBox | Self::ViewBox) {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+@@ -334,11 +323,8 @@ impl From<BackgroundOrigin> for BackgroundClip {
+             BackgroundOrigin::BorderBox => Self::BorderBox,
+             BackgroundOrigin::PaddingBox => Self::PaddingBox,
+             BackgroundOrigin::ContentBox => Self::ContentBox,
+-            #[cfg(feature = "gecko")]
+             BackgroundOrigin::FillBox => Self::FillBox,
+-            #[cfg(feature = "gecko")]
+             BackgroundOrigin::StrokeBox => Self::StrokeBox,
+-            #[cfg(feature = "gecko")]
+             BackgroundOrigin::ViewBox => Self::ViewBox,
+         }
+     }
+@@ -369,6 +355,6 @@ impl From<BackgroundOrigin> for BackgroundClip {
  pub enum ImageLayerAttachment {
      Scroll,
      Fixed,

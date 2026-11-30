@@ -694,5 +694,27 @@ The patches below were written on 0.22.0 and carried to 0.24.0 by a three-way me
    `rlh` units (CSS Values 4 §6.1.1); without it 1.2em. Upstream resolved `normal` to 0, so
    `height: 1lh` collapsed a box whenever its line height was `normal`.
 
+111. **Selectors the servo build left out** (`servo/selector_parser.rs`, `stylist.rs`, `dom.rs`,
+   `selector_map.rs`, `invalidation/element/state_and_attributes.rs`): `:-webkit-any()` is `:is()` under
+   its compat name (`is_is_alias`); `:lang()` and `:dir()` may follow `::part()` (CSS Shadow Parts 1 §4);
+   `:host-context()` (CSS Scoping 1 §3.2, the selectors patch in `vendor/selectors`): a rule with it in
+   its subject compound sets `CascadeData::any_host_context_rule`, and `TElement::each_host_context_rule_data`
+   (the embedder lists the shadow trees that have such rules) lets the changes of any element, the host's
+   ancestors among them, consult those trees' invalidation maps in `state_and_attributes.rs`. Only a
+   `:host-context()` at the top level of the selector counts (not one inside `:is()` or `:not()`); it is not put in a
+   rule bucket. `CascadeData::any_host_has_rule` (a `:host` and a `:has()` in a selector) is for the embedder, which restyles
+   the host when its shadow tree changes.
+112. **Script animations on `::before` and `::after`** (Web Animations 1 §5.4, `dom.rs`, `matching.rs`):
+   `TElement::script_animation_rule_for_pseudo` (default `None`) is called from the servo
+   `process_animations_for_pseudo`; when it returns a block, that block (the CSS animations' values with
+   the script effects composited over them) takes the place of the pseudo-element's CSS animation
+   declarations at the Animations level.
+113. **`mask-clip` and `mask-origin` boxes in the servo build** (CSS Masking 1 §7.4-7.5;
+   `values/specified/background.rs`, `properties/shorthands.rs`, `properties/mod.rs`): `fill-box`,
+   `stroke-box`, `view-box` and `no-clip` lose their gecko-only lines (still refused by
+   `background-clip` and `background-origin`), the `mask` shorthand serializes `no-clip` as gecko does,
+   and `-webkit-mask-clip` / `-webkit-mask-origin` also take the legacy `border`, `padding` and
+   `content` (`parse_legacy_webkit_mask_box`). snowlark-layout paints `no-clip` unclipped.
+
 To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 still lacks, and run `cargo test -p snowlark-style`.
