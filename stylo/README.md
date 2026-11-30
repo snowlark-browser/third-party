@@ -12,7 +12,7 @@ CSS engine of Servo and Firefox, with changes for Snowlark.
 
 ## Contents
 
-- The complete source of the `stylo` crate as it is built into Snowlark (source revision e8e6918f086b), including the
+- The complete source of the `stylo` crate as it is built into Snowlark (source revision aff3d2d991ef), including the
   files that are unchanged from the release.
 - `CHANGES.diff`: every change from the unmodified release to this source, as one diff.
 - `SNOWLARK-PATCHES.md`: the list of changes with the reason for each. In the source, each change
@@ -703,6 +703,9 @@ The other Stylo crates Snowlark uses (`selectors`, `stylo_atoms`, `stylo_dom`, `
    `background-clip` and `background-origin`), the `mask` shorthand serializes `no-clip` as gecko does,
    and `-webkit-mask-clip` / `-webkit-mask-origin` also take the legacy `border`, `padding` and
    `content` (`parse_legacy_webkit_mask_box`). snowlark-layout paints `no-clip` unclipped.
+114. **Intrinsic tracks in `repeat(auto-fill | auto-fit, ...)`** (css-grid-3 §3.1.1, `values/specified/grid.rs`
+   `TrackRepeat::parse_with_repeat_type`): while `layout.css.display-grid-lanes.enabled` is on, an
+   `<auto-repeat>` takes any `<track-size>`; the tracks outside it must still be fixed sizes.
 
 To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 still lacks, and run `cargo test -p snowlark-style`.

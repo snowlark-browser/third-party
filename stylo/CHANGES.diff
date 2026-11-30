@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..0078868f
+index 00000000..ba452dd8
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,723 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1100,6 +1100,9 @@ index 00000000..0078868f
 +   `background-clip` and `background-origin`), the `mask` shorthand serializes `no-clip` as gecko does,
 +   and `-webkit-mask-clip` / `-webkit-mask-origin` also take the legacy `border`, `padding` and
 +   `content` (`parse_legacy_webkit_mask_box`). snowlark-layout paints `no-clip` unclipped.
++114. **Intrinsic tracks in `repeat(auto-fill | auto-fit, ...)`** (css-grid-3 §3.1.1, `values/specified/grid.rs`
++   `TrackRepeat::parse_with_repeat_type`): while `layout.css.display-grid-lanes.enabled` is on, an
++   `<auto-repeat>` takes any `<track-size>`; the tracks outside it must still be fixed sizes.
 +
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
@@ -11605,6 +11608,23 @@ index 8b65b3d4..62916582 100644
      }
  }
  
+diff --git a/values/specified/grid.rs b/values/specified/grid.rs
+index 3056a17f..ba0528c0 100644
+--- a/values/specified/grid.rs
++++ b/values/specified/grid.rs
+@@ -163,7 +163,11 @@ impl TrackRepeat<LengthPercentage, Integer> {
+                         current_names = input.try_parse(parse_line_names).unwrap_or_default();
+                         if let Ok(track_size) = input.try_parse(|i| TrackSize::parse(context, i)) {
+                             if !track_size.is_fixed() {
+-                                if is_auto {
++                                // css-grid-3 §3.1.1: <auto-repeat> takes any <track-size> (its
++                                // intrinsic tracks get a hypothetical size to count repetitions)
++                                if is_auto
++                                    && !static_prefs::pref!("layout.css.display-grid-lanes.enabled")
++                                {
+                                     // should be <fixed-size> for <auto-repeat>
+                                     return Err(ParseError::custom(
+                                         StyleParseErrorKind::UnspecifiedError,
 diff --git a/values/specified/image.rs b/values/specified/image.rs
 index 336baa3f..5019eda3 100644
 --- a/values/specified/image.rs
