@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..ba452dd8
+index 00000000..cb624436
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,754 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1103,6 +1103,37 @@ index 00000000..ba452dd8
 +114. **Intrinsic tracks in `repeat(auto-fill | auto-fit, ...)`** (css-grid-3 §3.1.1, `values/specified/grid.rs`
 +   `TrackRepeat::parse_with_repeat_type`): while `layout.css.display-grid-lanes.enabled` is on, an
 +   `<auto-repeat>` takes any `<track-size>`; the tracks outside it must still be fixed sizes.
++115. **`perspective` and `transform` are zoom-dependent** (`properties/data.py`): their computed lengths are
++   zoomed like the others, so an explicitly inherited value is zoomed again by the inheriting element's
++   effective zoom (CSS Viewport 1 §zoom) instead of keeping the parent's zoomed length.
++116. **Scroll-driven Animations 1's timeline properties in the servo build** (`properties/longhands.toml`,
++   `properties/shorthands.toml`, `properties/shorthands.rs`): `scroll-timeline-name`, `scroll-timeline-axis`,
++   `view-timeline-name`, `view-timeline-axis`, `view-timeline-inset`, `timeline-scope` and the
++   `scroll-timeline`, `view-timeline` and `animation-range` shorthands lose their gecko-only lines and
++   take the servo build's `layout.css.scroll-driven-animations.enabled` preference, as
++   `animation-timeline` and `animation-range-start`/`-end` already did.
++117. **The starting style in the servo build** (CSS Transitions 2 §3.1, `matching.rs`): an element or `::before`/
++   `::after` with no before-change style (no style in the previous style change event, or `display: none` there)
++   whose new style specifies transitions has its starting style resolved (its rules with the `@starting-style`
++   ones included, `resolve_starting_style`, as the gecko build already did), and its transitions start from it
++   unless it is `display: none`. The `::before`/`::after` of a `display: none` element generate no box: their
++   transitions and animations are canceled, the transition and animation rule nodes a recascade from their old
++   rules carries are taken out, and they have no before-change style when the element is displayed again.
++118. **CSS animations on progress-based timelines in the servo build** (CSS Animations 2 §3, Scroll-driven
++   Animations 1 §4; `servo/animation.rs`, `properties/properties.mako.rs`): an `Animation` keeps its computed
++   `animation-timeline`, `animation-range-start`/`-end`, whether its duration is `auto` and its
++   `animation-play-state`. One whose timeline is not `auto` starts held with no current time (`Paused(NaN)`, which
++   applies nothing) and is moved only by its embedder (`progress_timing`: its delay and iteration duration in the
++   timeline's units); a new style updates its keyframes, timing and range in place, and a change between a
++   time-based and a progress-based timeline starts it again. `animations_equals` compares the timelines and ranges
++   too, so a change of them alone updates the animations.
++119. **`::cue`, `::cue()`, `:past` and `:future` in the servo build** (`servo/selector_parser.rs`,
++   `selector_map.rs`; WebVTT §8.2): `PseudoElement::Cue` (`::cue`) and `CueFunction` (`::cue(...)`, whose
++   argument the selectors crate keeps as an `:is()` in the pseudo-element's compound) are implemented,
++   element-backed pseudo-elements with the `APPLIES_TO_CUE` property restriction. `:past` and `:future` parse
++   and match no element yet. A selector's buckets in the rule hash come from its originating compound only
++   (`find_bucket`): a pseudo-element's compound is matched against the element that stands for it, while rules
++   are looked up by the originating element.
 +
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
@@ -1935,10 +1966,31 @@ index be39c844..64fe69bf 100644
          };
  
 diff --git a/matching.rs b/matching.rs
-index a6335e94..3894d59a 100644
+index a6335e94..a4ea28e8 100644
 --- a/matching.rs
 +++ b/matching.rs
-@@ -547,37 +547,36 @@ trait PrivateMatchMethods: TElement {
+@@ -539,6 +539,20 @@ trait PrivateMatchMethods: TElement {
+         }
+     }
+ 
++    /// Snowlark patch 117: CSS Transitions 2 §3.1, whether the element or pseudo-element has no
++    /// before-change style (it had no style in the previous style change event, or was
++    /// `display: none` there) while its new style specifies transitions, so that its starting
++    /// style must be resolved.
++    #[cfg(feature = "servo")]
++    fn needs_starting_style(
++        old_values: Option<&ComputedValues>,
++        new_values: &ComputedValues,
++    ) -> bool {
++        new_values.get_ui().specifies_transitions()
++            && !new_values.get_box().get_display().is_none()
++            && old_values.map_or(true, |old| old.get_box().get_display().is_none())
++    }
++
+     #[cfg(feature = "servo")]
+     fn process_animations(
+         &self,
+@@ -547,37 +561,55 @@ trait PrivateMatchMethods: TElement {
          new_resolved_styles: &mut ResolvedElementStyles,
          _important_rules_changed: bool,
      ) {
@@ -1946,11 +1998,30 @@ index a6335e94..3894d59a 100644
 -        use crate::dom::TDocument;
 -
 -        let style_changed = self.process_animations_for_style(
++        // Snowlark patch 117: the starting style (CSS Transitions 2 §3.1), the after-change style
++        // with the `@starting-style` rules applied, stands in for a missing before-change style.
++        let starting_style = if Self::needs_starting_style(
++            old_styles.primary.as_deref(),
++            new_resolved_styles.primary_style(),
++        ) {
++            StyleResolverForElement::new(
++                *self,
++                context,
++                RuleInclusion::All,
++                PseudoElementResolution::IfApplicable,
++            )
++            .resolve_starting_style(new_resolved_styles.primary_style())
++            .map(|s| s.0)
++            .filter(|s| !s.get_box().get_display().is_none())
++        } else {
++            None
++        };
 +        let mut style_changed = self.process_animations_for_style(
              context,
              &mut old_styles.primary,
              new_resolved_styles.primary_style_mut(),
              /* pseudo_element = */ None,
++            starting_style,
          );
 +        // Snowlark patch: script animations' keyframes computed against the new style.
 +        let new_primary = new_resolved_styles.primary_style().clone();
@@ -1986,11 +2057,126 @@ index a6335e94..3894d59a 100644
                  &mut rule_node,
              );
  
-@@ -644,11 +643,22 @@ trait PrivateMatchMethods: TElement {
-             Some(pseudo_element.clone()),
-         );
+@@ -622,9 +654,14 @@ trait PrivateMatchMethods: TElement {
+         pseudo_element: PseudoElement,
+     ) {
+         use crate::animation::AnimationSetKey;
+-        use crate::dom::TDocument;
  
+         let key = AnimationSetKey::new_for_pseudo(self.as_node().opaque(), pseudo_element.clone());
++        // Snowlark patch 117: the pseudo-elements of a `display: none` element generate no box
++        // (CSS Display 3 §2.5), so their transitions and animations are canceled as the element's
++        // are, and they have no before-change style when the element is displayed again.
++        // A style cascaded again from its old rules still has their transition and animation rule
++        // nodes, so they are taken out.
++        let is_none = |s: &ComputedValues| s.get_box().get_display().is_none();
+         let style = match new_resolved_styles.pseudos.get(&pseudo_element) {
+             Some(style) => Arc::clone(style),
+             None => {
+@@ -635,23 +672,24 @@ trait PrivateMatchMethods: TElement {
+                 return;
+             },
+         };
+-
+-        let old_style = old_styles.pseudos.get(&pseudo_element).cloned();
+-        self.process_animations_for_style(
+-            context,
+-            &old_style,
+-            &style,
+-            Some(pseudo_element.clone()),
+-        );
+-
 -        let declarations = context.shared.animations.get_all_declarations(
+-            &key,
+-            context.shared.current_time_for_animations,
+-            self.as_node().owner_doc().shared_lock(),
+-        );
+-        if declarations.is_empty() {
+-            return;
+-        }
++        let declarations = if is_none(new_resolved_styles.primary_style()) {
++            context
++                .shared
++                .animations
++                .cancel_all_animations_for_key(&key);
++            crate::properties::AnimationDeclarations::default()
++        } else {
++            match self.pseudo_animation_declarations(
++                context,
++                old_styles,
++                new_resolved_styles,
++                &pseudo_element,
++                &style,
++            ) {
++                Some(declarations) => declarations,
++                None => return,
++            }
++        };
+ 
+         let mut rule_node = style.rules().clone();
+         Self::replace_single_rule_node(
+@@ -696,6 +734,86 @@ trait PrivateMatchMethods: TElement {
+             .set(&pseudo_element, new_style.0);
+     }
+ 
++    /// The transitions and animations of a pseudo-element of a displayed element, updated for its
++    /// new style; `None` when it has none.
++    #[cfg(feature = "servo")]
++    fn pseudo_animation_declarations(
++        &self,
++        context: &mut StyleContext<Self>,
++        old_styles: &ElementStyles,
++        new_resolved_styles: &ResolvedElementStyles,
++        pseudo_element: &PseudoElement,
++        style: &Arc<ComputedValues>,
++    ) -> Option<crate::properties::AnimationDeclarations> {
++        use crate::animation::AnimationSetKey;
++        use crate::dom::TDocument;
++
++        let key = AnimationSetKey::new_for_pseudo(self.as_node().opaque(), pseudo_element.clone());
++        let is_none = |s: &ComputedValues| s.get_box().get_display().is_none();
++        let pseudo_element = pseudo_element.clone();
++        let style = Arc::clone(style);
++        let old_style = match old_styles.primary.as_deref() {
++            Some(primary) if !is_none(primary) => old_styles.pseudos.get(&pseudo_element).cloned(),
++            _ => None,
++        };
++        // Snowlark patch 117: the pseudo-element's starting style, cascaded as its style is.
++        let starting_style = if Self::needs_starting_style(old_style.as_deref(), &style)
++            && crate::rule_tree::RuleTree::has_starting_style(style.rules())
++        {
++            let inputs = CascadeInputs {
++                rules: Some(style.rules().clone()),
++                visited_rules: style.visited_rules().cloned(),
++                flags: style.flags.for_cascade_inputs(),
++                included_cascade_flags: RuleCascadeFlags::STARTING_STYLE,
++            };
++            Some(
++                StyleResolverForElement::new(
++                    *self,
++                    context,
++                    RuleInclusion::All,
++                    PseudoElementResolution::IfApplicable,
++                )
++                .cascade_style_and_visited_for_pseudo_with_default_parents(
++                    inputs,
++                    &pseudo_element,
++                    &new_resolved_styles.primary,
++                )
++                .0,
++            )
++            .filter(|s| !s.get_box().get_display().is_none())
++        } else {
++            None
++        };
++        self.process_animations_for_style(
++            context,
++            &old_style,
++            &style,
++            Some(pseudo_element.clone()),
++            starting_style,
++        );
++
 +        // Snowlark patch: script animations targeting the pseudo-element composite over its CSS
 +        // animations.
 +        let script = self.script_animation_rule_for_pseudo(
@@ -2000,17 +2186,45 @@ index a6335e94..3894d59a 100644
 +            &new_resolved_styles.primary,
 +        );
 +        let mut declarations = context.shared.animations.get_all_declarations(
-             &key,
-             context.shared.current_time_for_animations,
-             self.as_node().owner_doc().shared_lock(),
-         );
++            &key,
++            context.shared.current_time_for_animations,
++            self.as_node().owner_doc().shared_lock(),
++        );
 +        if let Some(script) = script {
 +            declarations.animations = script;
 +        }
-         if declarations.is_empty() {
-             return;
-         }
-@@ -747,10 +757,20 @@ trait PrivateMatchMethods: TElement {
++        if declarations.is_empty() {
++            return None;
++        }
++        Some(declarations)
++    }
++
+     #[cfg(feature = "servo")]
+     fn process_animations_for_style(
+         &self,
+@@ -703,6 +821,7 @@ trait PrivateMatchMethods: TElement {
+         old_values: &Option<Arc<ComputedValues>>,
+         new_values: &Arc<ComputedValues>,
+         pseudo_element: Option<PseudoElement>,
++        starting_style: Option<Arc<ComputedValues>>,
+     ) -> bool {
+         use crate::animation::{AnimationSetKey, AnimationState};
+ 
+@@ -715,9 +834,12 @@ trait PrivateMatchMethods: TElement {
+             pseudo_element,
+         );
+ 
++        // Snowlark patch 117: transitions start from the starting style when there is no
++        // before-change style.
++        let before_change_values = starting_style.as_ref().or(old_values.as_ref());
+         let might_need_transitions_update = self.might_need_transitions_update(
+             context,
+-            old_values.as_deref(),
++            before_change_values.map(|s| &**s),
+             new_values,
+             pseudo_element,
+         );
+@@ -747,10 +869,20 @@ trait PrivateMatchMethods: TElement {
                  PseudoElementResolution::IfApplicable,
              );
  
@@ -2032,8 +2246,12 @@ index a6335e94..3894d59a 100644
                  &mut resolver,
              );
          }
-@@ -761,6 +781,15 @@ trait PrivateMatchMethods: TElement {
-             old_values.as_ref(),
+@@ -758,9 +890,18 @@ trait PrivateMatchMethods: TElement {
+         animation_set.update_transitions_for_new_style(
+             might_need_transitions_update,
+             &shared_context,
+-            old_values.as_ref(),
++            before_change_values,
              after_change_style.as_ref().unwrap_or(new_values),
          );
 +        // Snowlark patch: a property a script animation animates does not transition (its animated
@@ -2407,10 +2625,15 @@ index 7b5c8a80..780775de 100644
      "-webkit-shape-margin",
  ]
 diff --git a/properties/data.py b/properties/data.py
-index bde5c817..7416aca2 100644
+index bde5c817..32e6024f 100644
 --- a/properties/data.py
 +++ b/properties/data.py
-@@ -531,6 +531,8 @@ class Longhand(Property):
+@@ -528,9 +528,13 @@ class Longhand(Property):
+             "NonNegativeLengthPercentage",
+             "NonNegativeLengthPercentageOrAuto",
+             "NonNegativeLengthPercentageOrNormal",
++            # Snowlark patch: their lengths are zoomed (SNOWLARK-PATCHES.md 115).
++            "Perspective",
              "Position",
              "PositionOrAuto",
              "SimpleShadow",
@@ -2419,7 +2642,16 @@ index bde5c817..7416aca2 100644
              "Size",
              "SVGLength",
              "SVGStrokeDashArray",
-@@ -554,6 +556,17 @@ class Longhand(Property):
+@@ -538,6 +542,8 @@ class Longhand(Property):
+             "TextDecorationLength",
+             "TextDecorationInset",
+             "TextIndent",
++            # Snowlark patch (SNOWLARK-PATCHES.md 115).
++            "Transform",
+             "WordSpacing",
+         }
+ 
+@@ -554,6 +560,17 @@ class Longhand(Property):
          if self.predefined_type:
              return self.predefined_type in {
                  "BackgroundOrigin",
@@ -2437,7 +2669,7 @@ index bde5c817..7416aca2 100644
                  "WhiteSpaceCollapse",
                  "FontVariantCaps",
                  "FontVariantPosition",
-@@ -591,7 +604,7 @@ class Longhand(Property):
+@@ -591,7 +608,7 @@ class Longhand(Property):
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -2446,7 +2678,7 @@ index bde5c817..7416aca2 100644
                  "Hyphens",
                  "EmptyCells",
                  "BorderCollapse",
-@@ -1372,13 +1385,26 @@ class PropertyRestrictions:
+@@ -1372,13 +1389,26 @@ class PropertyRestrictions:
  
      # https://drafts.csswg.org/css-pseudo/#highlight-pseudos
      # https://drafts.csswg.org/css-pseudo/#highlight-styling
@@ -2584,7 +2816,7 @@ index 58cc9111..b0c72402 100644
      ///
      /// SERVO ONLY: This doesn't properly handle things like updating 'em' units
 diff --git a/properties/longhands.toml b/properties/longhands.toml
-index 1a78e05f..0794ab39 100644
+index 1a78e05f..6dfe6a42 100644
 --- a/properties/longhands.toml
 +++ b/properties/longhands.toml
 @@ -129,7 +129,6 @@ affects = "layout"
@@ -3110,7 +3342,72 @@ index 1a78e05f..0794ab39 100644
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2350,7 +2432,7 @@ affects = ""
+@@ -2272,10 +2354,11 @@ affects = ""
+ type = "ScrollAxis"
+ initial = "computed::ScrollAxis::default()"
+ struct = "ui"
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ vector = { need_index = true }
+ animation_type = "none"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-axis"
+ rule_types_allowed = ["style"]
+ affects = ""
+@@ -2284,10 +2367,11 @@ affects = ""
+ type = "TimelineName"
+ initial = "computed::TimelineName::none()"
+ struct = "ui"
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ vector = { need_index = true }
+ animation_type = "none"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-name"
+ rule_types_allowed = ["style"]
+ affects = ""
+@@ -2296,10 +2380,11 @@ affects = ""
+ type = "ScrollAxis"
+ initial = "computed::ScrollAxis::default()"
+ struct = "ui"
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ vector = { need_index = true }
+ animation_type = "none"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
+ rule_types_allowed = ["style"]
+ affects = ""
+@@ -2308,10 +2393,11 @@ affects = ""
+ type = "ViewTimelineInset"
+ initial = "computed::ViewTimelineInset::default()"
+ struct = "ui"
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ vector = { need_index = true }
+ animation_type = "none"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
+ rule_types_allowed = ["style"]
+ affects = ""
+@@ -2320,10 +2406,11 @@ affects = ""
+ type = "TimelineName"
+ initial = "computed::TimelineName::none()"
+ struct = "ui"
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ vector = { need_index = true }
+ animation_type = "none"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
+ rule_types_allowed = ["style"]
+ affects = ""
+@@ -2350,7 +2437,7 @@ affects = ""
  type = "VectorEffect"
  initial = "computed::VectorEffect::none()"
  struct = "svg"
@@ -3119,7 +3416,7 @@ index 1a78e05f..0794ab39 100644
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2521,7 +2603,6 @@ affects = "paint"
+@@ -2521,7 +2608,6 @@ affects = "paint"
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "inherited_text"
@@ -3127,7 +3424,7 @@ index 1a78e05f..0794ab39 100644
  ignored_when_colors_disabled = true
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
  affects = "paint"
-@@ -2530,7 +2611,6 @@ affects = "paint"
+@@ -2530,7 +2616,6 @@ affects = "paint"
  type = "LineWidth"
  initial = "app_units::Au(0)"
  struct = "inherited_text"
@@ -3135,7 +3432,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2635,7 +2715,6 @@ affects = "layout"
+@@ -2635,7 +2720,6 @@ affects = "layout"
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -3143,7 +3440,7 @@ index 1a78e05f..0794ab39 100644
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property"
  affects = "overflow"
-@@ -2686,6 +2765,8 @@ servo_restyle_damage = "rebuild_stacking_context"
+@@ -2686,6 +2770,8 @@ servo_restyle_damage = "rebuild_stacking_context"
  affects = "overflow"
  
  [writing-mode]
@@ -3152,7 +3449,7 @@ index 1a78e05f..0794ab39 100644
  type = "WritingModeProperty"
  initial = "computed::WritingModeProperty::HorizontalTb"
  struct = "inherited_box"
-@@ -2868,6 +2949,8 @@ ignored_when_colors_disabled = true
+@@ -2868,6 +2954,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-block-start-color]
@@ -3161,7 +3458,7 @@ index 1a78e05f..0794ab39 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2878,6 +2961,8 @@ ignored_when_colors_disabled = true
+@@ -2878,6 +2966,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-block-end-color]
@@ -3170,7 +3467,7 @@ index 1a78e05f..0794ab39 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2888,6 +2973,8 @@ ignored_when_colors_disabled = true
+@@ -2888,6 +2978,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-inline-start-color]
@@ -3179,7 +3476,7 @@ index 1a78e05f..0794ab39 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2899,6 +2986,8 @@ ignored_when_colors_disabled = true
+@@ -2899,6 +2991,8 @@ ignored_when_colors_disabled = true
  affects = "paint"
  
  [border-inline-end-color]
@@ -3188,7 +3485,7 @@ index 1a78e05f..0794ab39 100644
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "border"
-@@ -2950,6 +3039,8 @@ logical_group = "border-style"
+@@ -2950,6 +3044,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-block-start-style]
@@ -3197,7 +3494,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -2961,6 +3052,8 @@ logical_group = "border-style"
+@@ -2961,6 +3057,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-block-end-style]
@@ -3206,7 +3503,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -2972,6 +3065,8 @@ logical_group = "border-style"
+@@ -2972,6 +3070,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-inline-start-style]
@@ -3215,7 +3512,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -2984,6 +3079,8 @@ logical_group = "border-style"
+@@ -2984,6 +3084,8 @@ logical_group = "border-style"
  affects = "layout"
  
  [border-inline-end-style]
@@ -3224,7 +3521,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderStyle"
  initial = "specified::BorderStyle::None"
  struct = "border"
-@@ -3040,6 +3137,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3040,6 +3142,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-block-start-width]
@@ -3233,7 +3530,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3051,6 +3150,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3051,6 +3155,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-block-end-width]
@@ -3242,7 +3539,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3062,6 +3163,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3062,6 +3168,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-inline-start-width]
@@ -3251,7 +3548,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3074,6 +3177,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3074,6 +3182,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [border-inline-end-width]
@@ -3260,7 +3557,7 @@ index 1a78e05f..0794ab39 100644
  type = "BorderSideWidth"
  initial = "computed::BorderSideWidth::medium()"
  struct = "border"
-@@ -3326,6 +3431,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3326,6 +3436,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-block-start]
@@ -3269,7 +3566,7 @@ index 1a78e05f..0794ab39 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3339,6 +3446,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3339,6 +3451,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-block-end]
@@ -3278,7 +3575,7 @@ index 1a78e05f..0794ab39 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3352,6 +3461,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3352,6 +3466,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-inline-start]
@@ -3287,7 +3584,7 @@ index 1a78e05f..0794ab39 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3366,6 +3477,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3366,6 +3482,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [margin-inline-end]
@@ -3296,7 +3593,7 @@ index 1a78e05f..0794ab39 100644
  type = "Margin"
  initial = "computed::Margin::zero()"
  struct = "margin"
-@@ -3393,7 +3506,7 @@ affects = "layout"
+@@ -3393,7 +3511,7 @@ affects = "layout"
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3305,7 +3602,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3516,7 @@ affects = ""
+@@ -3403,7 +3521,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3314,7 +3611,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3526,7 @@ affects = ""
+@@ -3413,7 +3531,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3323,7 +3620,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3536,7 @@ affects = ""
+@@ -3423,7 +3541,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3332,7 +3629,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3546,7 @@ affects = ""
+@@ -3433,7 +3551,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3341,7 +3638,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3557,7 @@ affects = ""
+@@ -3444,7 +3562,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3350,7 +3647,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3568,7 @@ affects = ""
+@@ -3455,7 +3573,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3359,7 +3656,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3579,7 @@ affects = ""
+@@ -3466,7 +3584,7 @@ affects = ""
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3368,7 +3665,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3518,6 +3631,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3518,6 +3636,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-block-start]
@@ -3377,7 +3674,7 @@ index 1a78e05f..0794ab39 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3529,6 +3644,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3529,6 +3649,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-block-end]
@@ -3386,7 +3683,7 @@ index 1a78e05f..0794ab39 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3540,6 +3657,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3540,6 +3662,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-inline-start]
@@ -3395,7 +3692,7 @@ index 1a78e05f..0794ab39 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3552,6 +3671,8 @@ servo_restyle_damage = "rebuild_box"
+@@ -3552,6 +3676,8 @@ servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
  [padding-inline-end]
@@ -3404,7 +3701,7 @@ index 1a78e05f..0794ab39 100644
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "padding"
-@@ -3567,7 +3688,7 @@ affects = "layout"
+@@ -3567,7 +3693,7 @@ affects = "layout"
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3413,7 +3710,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +3698,7 @@ affects = ""
+@@ -3577,7 +3703,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3422,7 +3719,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +3708,7 @@ affects = ""
+@@ -3587,7 +3713,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3431,7 +3728,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +3718,7 @@ affects = ""
+@@ -3597,7 +3723,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3440,7 +3737,7 @@ index 1a78e05f..0794ab39 100644
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +3728,7 @@ affects = ""
+@@ -3607,7 +3733,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3449,7 +3746,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +3739,7 @@ affects = ""
+@@ -3618,7 +3744,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3458,7 +3755,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +3750,7 @@ affects = ""
+@@ -3629,7 +3755,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3467,7 +3764,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +3761,7 @@ affects = ""
+@@ -3640,7 +3766,7 @@ affects = ""
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3476,7 +3773,7 @@ index 1a78e05f..0794ab39 100644
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3692,6 +3813,8 @@ affects = "paint"
+@@ -3692,6 +3818,8 @@ affects = "paint"
  servo_restyle_damage = "repaint"
  
  [box-decoration-break]
@@ -3485,7 +3782,7 @@ index 1a78e05f..0794ab39 100644
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
  animation_type = "discrete"
-@@ -3739,6 +3862,17 @@ affects = ""
+@@ -3739,6 +3867,17 @@ affects = ""
  type = "ScrollBehavior"
  initial = "computed::ScrollBehavior::Auto"
  
@@ -3503,7 +3800,7 @@ index 1a78e05f..0794ab39 100644
  [isolation]
  struct = "box"
  spec = "https://drafts.fxtf.org/compositing/#isolation"
-@@ -3770,7 +3904,7 @@ initial = "computed::Orient::Inline"
+@@ -3770,7 +3909,7 @@ initial = "computed::Orient::Inline"
  
  [column-fill]
  struct = "column"
@@ -3512,7 +3809,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-fill"
  animation_type = "discrete"
  affects = "layout"
-@@ -3778,6 +3912,8 @@ type = "ColumnFill"
+@@ -3778,6 +3917,8 @@ type = "ColumnFill"
  initial = "computed::ColumnFill::Balance"
  
  [column-span]
@@ -3521,7 +3818,7 @@ index 1a78e05f..0794ab39 100644
  struct = "column"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
  animation_type = "discrete"
-@@ -3805,6 +3941,7 @@ gecko_ffi_name = "mFont.kerning"
+@@ -3805,6 +3946,7 @@ gecko_ffi_name = "mFont.kerning"
  type = "FontKerning"
  initial = "computed::FontKerning::Auto"
  
@@ -3529,7 +3826,7 @@ index 1a78e05f..0794ab39 100644
  [font-variant-emoji]
  struct = "font"
  servo_pref = "layout.css.font-variant-emoji.enabled"
-@@ -3903,7 +4040,7 @@ initial = "computed::TextOrientation::Mixed"
+@@ -3903,7 +4045,7 @@ initial = "computed::TextOrientation::Mixed"
  
  [image-orientation]
  struct = "inherited_box"
@@ -3538,7 +3835,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4049,7 @@ initial = "computed::ImageOrientation::FromImage"
+@@ -3912,7 +4054,7 @@ initial = "computed::ImageOrientation::FromImage"
  
  [text-anchor]
  struct = "inherited_svg"
@@ -3547,7 +3844,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4058,7 @@ initial = "computed::TextAnchor::Start"
+@@ -3921,7 +4063,7 @@ initial = "computed::TextAnchor::Start"
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -3556,7 +3853,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4067,7 @@ initial = "computed::ColorInterpolation::Srgb"
+@@ -3930,7 +4072,7 @@ initial = "computed::ColorInterpolation::Srgb"
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -3565,7 +3862,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4076,7 @@ initial = "computed::ColorInterpolation::Linearrgb"
+@@ -3939,7 +4081,7 @@ initial = "computed::ColorInterpolation::Linearrgb"
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -3574,7 +3871,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3986,7 +4123,7 @@ servo_pref = "layout.css.hyphens.enabled"
+@@ -3986,7 +4128,7 @@ servo_pref = "layout.css.hyphens.enabled"
  spec = "https://drafts.csswg.org/css-text/#propdef-hyphens"
  animation_type = "discrete"
  affects = "layout"
@@ -3583,7 +3880,7 @@ index 1a78e05f..0794ab39 100644
  type = "Hyphens"
  initial = "computed::Hyphens::Manual"
  
-@@ -4001,6 +4138,45 @@ aliases = ["-webkit-text-size-adjust"]
+@@ -4001,6 +4143,45 @@ aliases = ["-webkit-text-size-adjust"]
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
  
@@ -3629,7 +3926,7 @@ index 1a78e05f..0794ab39 100644
  [ruby-align]
  struct = "inherited_text"
  servo_pref = "layout.css.ruby.enabled"
-@@ -4249,7 +4425,6 @@ initial = "computed::WindowShadow::Auto"
+@@ -4249,7 +4430,6 @@ initial = "computed::WindowShadow::Auto"
  
  [field-sizing]
  struct = "ui"
@@ -3637,7 +3934,7 @@ index 1a78e05f..0794ab39 100644
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4290,6 +4465,65 @@ aliases = ["-webkit-box-orient"]
+@@ -4290,6 +4470,65 @@ aliases = ["-webkit-box-orient"]
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
  
@@ -3703,6 +4000,17 @@ index 1a78e05f..0794ab39 100644
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
+@@ -4344,8 +4583,9 @@ initial = "computed::WhiteSpaceCollapse::Collapse"
+ type = "ScopedName"
+ initial = "computed::ScopedName::none()"
+ struct = "ui"
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ animation_type = "none"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ spec = "https://drafts.csswg.org/scroll-animations-1/#timeline-scope"
+ affects = ""
 diff --git a/properties/mod.rs b/properties/mod.rs
 index 9bb53f65..e2b310dd 100644
 --- a/properties/mod.rs
@@ -3804,10 +4112,23 @@ index 9bb53f65..e2b310dd 100644
                              Ok(())
                          },
 diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
-index 7aa338f4..91473d8b 100644
+index 7aa338f4..7d135c2e 100644
 --- a/properties/properties.mako.rs
 +++ b/properties/properties.mako.rs
-@@ -1718,6 +1718,24 @@ impl ComputedValues {
+@@ -1550,7 +1550,11 @@ pub mod style_structs {
+                 self.animation_fill_mode_iter().eq(other.animation_fill_mode_iter()) &&
+                 self.animation_iteration_count_iter().eq(other.animation_iteration_count_iter()) &&
+                 self.animation_play_state_iter().eq(other.animation_play_state_iter()) &&
+-                self.animation_timing_function_iter().eq(other.animation_timing_function_iter())
++                self.animation_timing_function_iter().eq(other.animation_timing_function_iter()) &&
++                // (Snowlark patch 118: a change of timeline or range updates the animations too)
++                self.animation_timeline_iter().eq(other.animation_timeline_iter()) &&
++                self.animation_range_start_iter().eq(other.animation_range_start_iter()) &&
++                self.animation_range_end_iter().eq(other.animation_range_end_iter())
+             }
+ 
+         % elif style_struct.name == "Column":
+@@ -1718,6 +1722,24 @@ impl ComputedValues {
  % endif
  % endfor
  
@@ -3832,7 +4153,7 @@ index 7aa338f4..91473d8b 100644
      /// Writes the (resolved or computed) value of the given longhand as a string in `dest`.
      ///
      /// TODO(emilio): We should move all the special resolution from
-@@ -2048,6 +2066,24 @@ impl ComputedValuesInner {
+@@ -2048,6 +2070,24 @@ impl ComputedValuesInner {
          }
      % endfor
  
@@ -3857,7 +4178,7 @@ index 7aa338f4..91473d8b 100644
      #[inline]
      /// Returns whether the "content" property for the given style is completely
      /// ineffective, and would yield an empty `::before` or `::after`
-@@ -2550,13 +2586,23 @@ impl<'a> StyleBuilder<'a> {
+@@ -2550,13 +2590,23 @@ impl<'a> StyleBuilder<'a> {
  
      /// Turns this `StyleBuilder` into a proper `ComputedValues` instance.
      pub fn build(self) -> Arc<ComputedValues> {
@@ -3883,7 +4204,7 @@ index 7aa338f4..91473d8b 100644
              self.visited_style,
              % for style_struct in data.active_style_structs():
 diff --git a/properties/shorthands.rs b/properties/shorthands.rs
-index 35c75eaf..d7bc9c73 100644
+index 35c75eaf..e866f791 100644
 --- a/properties/shorthands.rs
 +++ b/properties/shorthands.rs
 @@ -542,7 +542,7 @@ pub mod border {
@@ -4024,6 +4345,33 @@ index 35c75eaf..d7bc9c73 100644
 +// Snowlark patch (SNOWLARK-PATCHES.md 17): in the servo build too.
  pub mod marker {
      pub use crate::properties::generated::shorthands::marker::*;
+ 
+@@ -1653,7 +1693,7 @@ pub mod position_try {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
++// Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ pub mod scroll_timeline {
+     pub use crate::properties::generated::shorthands::scroll_timeline::*;
+ 
+@@ -1710,7 +1750,7 @@ pub mod scroll_timeline {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
++// Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ pub mod view_timeline {
+     pub use crate::properties::generated::shorthands::view_timeline::*;
+ 
+@@ -1797,7 +1837,7 @@ pub mod view_timeline {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
++// Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ pub mod animation_range {
+     pub use crate::properties::generated::shorthands::animation_range::*;
  
 @@ -2082,7 +2122,9 @@ pub mod outline {
          let mut parsed = 0;
@@ -4171,7 +4519,7 @@ index 35c75eaf..d7bc9c73 100644
  
                  if has_clip && *clip != From::from(*origin) {
 diff --git a/properties/shorthands.toml b/properties/shorthands.toml
-index 6b557411..305423de 100644
+index 6b557411..5e3c8f21 100644
 --- a/properties/shorthands.toml
 +++ b/properties/shorthands.toml
 @@ -19,19 +19,19 @@ rule_types_allowed = ["style", "keyframe", "page", "position-try"]
@@ -4308,7 +4656,36 @@ index 6b557411..305423de 100644
  sub_properties = ["marker-start", "marker-end", "marker-mid"]
  spec = "https://svgwg.org/svg2-draft/painting.html#MarkerShorthand"
  
-@@ -471,15 +479,19 @@ sub_properties = ["outline-color", "outline-style", "outline-width"]
+@@ -361,22 +369,25 @@ extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
+ rule_types_allowed = ["style"]
+ 
+ [scroll-timeline]
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ sub_properties = ["scroll-timeline-name", "scroll-timeline-axis"]
+ spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-shorthand"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ 
+ [view-timeline]
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ sub_properties = ["view-timeline-name", "view-timeline-axis", "view-timeline-inset"]
+ spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-shorthand"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ 
+ [animation-range]
+-engine = "gecko"
++# Snowlark patch (SNOWLARK-PATCHES.md 116): in the servo build too.
+ sub_properties = ["animation-range-start", "animation-range-end"]
+ spec = "https://drafts.csswg.org/scroll-animations-1/#animation-range"
+ gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
+ 
+ [list-style]
+ sub_properties = ["list-style-position", "list-style-image", "list-style-type"]
+@@ -471,15 +482,19 @@ sub_properties = ["outline-color", "outline-style", "outline-width"]
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
  
  [columns]
@@ -4331,7 +4708,7 @@ index 6b557411..305423de 100644
  
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
-@@ -504,8 +516,8 @@ sub_properties = [
+@@ -504,8 +519,8 @@ sub_properties = [
    "font-kerning",
    "font-feature-settings",
    "font-language-override",
@@ -4341,7 +4718,7 @@ index 6b557411..305423de 100644
  ]
  spec = "https://drafts.csswg.org/css-fonts-3/#propdef-font"
  derive_value_info = false
-@@ -522,6 +534,7 @@ sub_properties = [
+@@ -522,6 +537,7 @@ sub_properties = [
  ]
  spec = "https://drafts.csswg.org/css-fonts-3/#propdef-font-variant"
  
@@ -4349,7 +4726,7 @@ index 6b557411..305423de 100644
  [font-synthesis]
  servo_pref = "layout.css.font-synthesis.enabled"
  sub_properties = ["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position"]
-@@ -534,6 +547,12 @@ sub_properties = ["text-box-trim", "text-box-edge"]
+@@ -534,6 +550,12 @@ sub_properties = ["text-box-trim", "text-box-edge"]
  spec = "https://drafts.csswg.org/css-inline/#text-box-shorthand"
  gecko_pref = "layout.css.text-box.enabled"
  
@@ -4362,7 +4739,7 @@ index 6b557411..305423de 100644
  [text-emphasis]
  servo_pref = "layout.css.text-emphasis.enabled"
  sub_properties = ["text-emphasis-style", "text-emphasis-color"]
-@@ -541,6 +560,7 @@ spec = "https://drafts.csswg.org/css-text-decor-3/#text-emphasis-property"
+@@ -541,6 +563,7 @@ spec = "https://drafts.csswg.org/css-text-decor-3/#text-emphasis-property"
  derive_serialize = true
  
  [text-wrap]
@@ -4370,7 +4747,7 @@ index 6b557411..305423de 100644
  sub_properties = ["text-wrap-mode", "text-wrap-style"]
  spec = "https://www.w3.org/TR/css-text-4/#text-wrap"
  
-@@ -550,13 +570,12 @@ spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
+@@ -550,13 +573,12 @@ spec = "https://www.w3.org/TR/css-text-4/#white-space-property"
  derive_value_info = false
  
  [-webkit-text-stroke]
@@ -5194,7 +5571,7 @@ index 0b1cd33f..27205a6d 100644
  
      /// Return an immutable reference to the `Option<T>` that this thread owns.
 diff --git a/selector_map.rs b/selector_map.rs
-index d5cb851d..3edc4df3 100644
+index d5cb851d..17c6d95d 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
 @@ -843,6 +843,11 @@ fn specific_bucket_for<'a>(
@@ -5209,11 +5586,50 @@ index d5cb851d..3edc4df3 100644
          Component::Host(ref selector) => {
              // Even tho we bucket shadow host rules in shadow trees, this rule could be in the
              // document.
+@@ -945,6 +950,7 @@ fn find_bucket<'a>(
+     let mut current_bucket = Bucket::Universal;
+ 
+     loop {
++        let disjoint_before = disjoint_buckets.len();
+         for ss in &mut iter {
+             let new_bucket =
+                 specific_bucket_for(ss, quirks_mode, disjoint_buckets, bucket_matches, nested);
+@@ -963,7 +969,19 @@ fn find_bucket<'a>(
+         // pseudo-classes may appear before them.
+         match iter.next_sequence() {
+             None => break,
+-            Some(Combinator::PseudoElement) => continue,
++            Some(Combinator::PseudoElement) => {
++                // Snowlark patch: the compound of a pseudo-element is matched against the
++                // element that stands for it (`::cue(b)`), while rules are looked up by the
++                // originating element: buckets come from the originating compound only.
++                if current_bucket != Bucket::Universal
++                    || disjoint_buckets.len() != disjoint_before
++                {
++                    current_bucket = Bucket::Universal;
++                    disjoint_buckets.truncate(disjoint_before);
++                    *bucket_matches = BucketMatches::Unknown;
++                }
++                continue;
++            },
+             Some(..) => {
+                 // We need to match the combinator.
+                 if *bucket_matches != BucketMatches::Unknown {
 diff --git a/servo/animation.rs b/servo/animation.rs
-index a5bf56c1..ee17f0ee 100644
+index a5bf56c1..7a35e3eb 100644
 --- a/servo/animation.rs
 +++ b/servo/animation.rs
-@@ -38,7 +38,7 @@ use servo_arc::Arc;
+@@ -29,6 +29,9 @@ use crate::style_resolver::StyleResolverForElement;
+ use crate::stylesheets::keyframes_rule::{KeyframesAnimation, KeyframesStep, KeyframesStepValue};
+ use crate::stylesheets::layer_rule::LayerOrder;
+ use crate::values::animated::{Animate, Procedure};
++use crate::values::computed::animation::{
++    AnimationRangeEnd, AnimationRangeStart, AnimationTimeline,
++};
+ use crate::values::computed::TimingFunction;
+ use crate::values::generics::easing::BeforeFlag;
+ use crate::values::specified::TransitionBehavior;
+@@ -38,7 +41,7 @@ use servo_arc::Arc;
  use std::fmt;
  
  /// Represents an animation for a given property.
@@ -5222,7 +5638,7 @@ index a5bf56c1..ee17f0ee 100644
  pub struct PropertyAnimation {
      /// The value we are animating from.
      from: AnimationValue,
-@@ -51,6 +51,25 @@ pub struct PropertyAnimation {
+@@ -51,6 +54,25 @@ pub struct PropertyAnimation {
  
      /// The duration of this `PropertyAnimation` in seconds.
      pub duration: f64,
@@ -5248,7 +5664,7 @@ index a5bf56c1..ee17f0ee 100644
  }
  
  impl PropertyAnimation {
-@@ -62,7 +81,9 @@ impl PropertyAnimation {
+@@ -62,7 +84,9 @@ impl PropertyAnimation {
  
      /// The output of the timing function given the progress ration of this animation.
      fn timing_function_output(&self, progress: f64) -> f64 {
@@ -5259,7 +5675,7 @@ index a5bf56c1..ee17f0ee 100644
          // FIXME: Need to set the before flag correctly.
          // In order to get the before flag, we have to know the current animation phase
          // and whether the iteration is reversed. For now, we skip this calculation
-@@ -74,16 +95,25 @@ impl PropertyAnimation {
+@@ -74,16 +98,25 @@ impl PropertyAnimation {
  
      /// Update the given animation at a given point of progress.
      fn calculate_value(&self, progress: f64) -> AnimationValue {
@@ -5287,7 +5703,7 @@ index a5bf56c1..ee17f0ee 100644
      }
  }
  
-@@ -599,6 +629,14 @@ pub struct Animation {
+@@ -599,6 +632,36 @@ pub struct Animation {
      /// Whether or not this animation is new and or has already been tracked
      /// by the script thread.
      pub is_new: bool,
@@ -5299,10 +5715,32 @@ index a5bf56c1..ee17f0ee 100644
 +
 +    /// (Snowlark patch 96: what [`Self::properties_changed`] gives while `effect_replaced`)
 +    no_properties: PropertyDeclarationIdSet,
++
++    /// Snowlark patch 118: the animation's `animation-timeline` (CSS Animations 2 §3,
++    /// Scroll-driven Animations 1 §4). One that is not `auto` runs on a progress-based timeline
++    /// that the page drives: it is held (`Paused`) where the page puts it, with no current time
++    /// (`Paused(NaN)`: no effect) until the page does, and the page's timing in the timeline's
++    /// units in [`Self::progress_timing`].
++    pub timeline: AnimationTimeline,
++
++    /// Snowlark patch 118: a progress-driven animation's delay and iteration duration (in the
++    /// timeline's units, as seconds) as the page converted them, `None` until it does.
++    pub progress_timing: Option<(f64, f64)>,
++
++    /// Snowlark patch 118: `animation-range-start` and `animation-range-end` (Scroll-driven
++    /// Animations 1 §4.2), which the page applies on a progress-based timeline.
++    pub range: (AnimationRangeStart, AnimationRangeEnd),
++
++    /// Snowlark patch 118: whether `animation-duration` is `auto` (`duration` is then 0).
++    pub duration_auto: bool,
++
++    /// Snowlark patch 118: whether `animation-play-state` is `paused` (a progress-driven
++    /// animation is held whatever its state: the page plays and pauses it).
++    pub play_paused: bool,
  }
  
  impl Animation {
-@@ -613,7 +651,61 @@ impl Animation {
+@@ -613,7 +676,61 @@ impl Animation {
              None => return true,
          };
  
@@ -5365,7 +5803,7 @@ index a5bf56c1..ee17f0ee 100644
      }
  
      /// Given the current time, advances this animation to the next iteration,
-@@ -629,7 +721,9 @@ impl Animation {
+@@ -629,7 +746,9 @@ impl Animation {
              return false;
          }
  
@@ -5376,11 +5814,19 @@ index a5bf56c1..ee17f0ee 100644
      }
  
      /// Attempts to advance this animation by `n` iterations, but stops when reaching
-@@ -675,9 +769,14 @@ impl Animation {
+@@ -675,9 +794,22 @@ impl Animation {
          n
      }
  
 -    fn remaining_iterations(&self) -> f64 {
++    /// Snowlark patch 118: the current iteration (0 for the first).
++    pub fn current_iteration(&self) -> f64 {
++        match self.iteration_state {
++            KeyframesIterationState::Finite(current, _) => current,
++            KeyframesIterationState::Infinite(current) => current,
++        }
++    }
++
 +    /// The iterations left, the current one included. (Snowlark patch 92: an infinite count of
 +    /// zero-length iterations has an active duration of zero, Web Animations 1 §4.6.5.2: it is over
 +    /// at once, at the end of the iteration it started in; [`maybe_start_animations`] gives it the
@@ -5392,7 +5838,7 @@ index a5bf56c1..ee17f0ee 100644
              KeyframesIterationState::Infinite(_) => f64::INFINITY,
          }
      }
-@@ -718,13 +817,30 @@ impl Animation {
+@@ -718,13 +850,30 @@ impl Animation {
          let progress = match self.state {
              AnimationState::Finished => return true,
              AnimationState::Paused(progress) => progress,
@@ -5424,7 +5870,7 @@ index a5bf56c1..ee17f0ee 100644
      /// Updates the appropiate state from other animation.
      ///
      /// This happens when an animation is re-submitted to layout, presumably
-@@ -748,9 +864,12 @@ impl Animation {
+@@ -748,9 +897,12 @@ impl Animation {
          let old_direction = self.current_direction;
          let old_state = self.state.clone();
          let old_iteration_state = self.iteration_state.clone();
@@ -5437,7 +5883,7 @@ index a5bf56c1..ee17f0ee 100644
  
          if self.delay != old_delay {
              // `started_at` incorporates the delay, so changing the delay necessarily changes `started_at`.
-@@ -759,7 +878,12 @@ impl Animation {
+@@ -759,7 +911,12 @@ impl Animation {
  
              match old_state {
                  Paused(old_progress) => {
@@ -5451,7 +5897,7 @@ index a5bf56c1..ee17f0ee 100644
                      progress -= self.iterate_by(progress);
                      self.state = Paused(progress);
                  },
-@@ -774,7 +898,7 @@ impl Animation {
+@@ -774,7 +931,7 @@ impl Animation {
                  },
                  Canceled | Pending | Running => {
                      // Re-advance iterations from a fresh iteration state.
@@ -5460,7 +5906,7 @@ index a5bf56c1..ee17f0ee 100644
                      match self.iteration_state {
                          KeyframesIterationState::Finite(ref mut current, _) => *current = 0.0,
                          _ => {},
-@@ -821,11 +945,18 @@ impl Animation {
+@@ -821,11 +978,18 @@ impl Animation {
              // If we're pausing the animation, compute the progress value.
              match (&mut self.state, &old_state) {
                  (&mut Pending, &Paused(progress)) => {
@@ -5481,7 +5927,7 @@ index a5bf56c1..ee17f0ee 100644
                  },
                  _ => {},
              }
-@@ -841,7 +972,8 @@ impl Animation {
+@@ -841,7 +1005,8 @@ impl Animation {
      /// Fill in an `AnimationValueMap` with values calculated from this animation at
      /// the given time value.
      fn get_property_declaration_at_time(&self, now: f64, map: &mut AnimationValueMap) {
@@ -5491,7 +5937,7 @@ index a5bf56c1..ee17f0ee 100644
              // Nothing to do.
              return;
          }
-@@ -850,7 +982,7 @@ impl Animation {
+@@ -850,11 +1015,15 @@ impl Animation {
          // >1.0 (after end or during multiple iterations).
          let progress = match self.state {
              AnimationState::Running | AnimationState::Pending | AnimationState::Finished => {
@@ -5500,7 +5946,15 @@ index a5bf56c1..ee17f0ee 100644
              },
              AnimationState::Paused(progress) => progress,
              AnimationState::Canceled => return,
-@@ -992,19 +1124,30 @@ impl Animation {
+         };
++        // (Snowlark patch 118: a progress-driven animation with no current time has no effect)
++        if progress.is_nan() {
++            return;
++        }
+ 
+         if progress < 0.
+             && self.fill_mode != AnimationFillMode::Backwards
+@@ -992,19 +1161,30 @@ impl Animation {
              let percentage_between_keyframes =
                  (next_keyframe.start_percentage - previous_keyframe.start_percentage).abs();
              let duration_between_keyframes = percentage_between_keyframes * self.duration;
@@ -5540,7 +5994,7 @@ index a5bf56c1..ee17f0ee 100644
              };
  
              let value = animation.calculate_value(progress_between_keyframes);
-@@ -1036,6 +1179,10 @@ pub struct Transition {
+@@ -1036,6 +1216,10 @@ pub struct Transition {
      /// timeline when this transition was created plus any animation delay.
      pub start_time: f64,
  
@@ -5551,7 +6005,7 @@ index a5bf56c1..ee17f0ee 100644
      /// The delay used for this transition.
      pub delay: f64,
  
-@@ -1072,9 +1219,11 @@ impl Transition {
+@@ -1072,9 +1256,11 @@ impl Transition {
              to,
              timing_function: timing_function.clone(),
              duration,
@@ -5563,7 +6017,7 @@ index a5bf56c1..ee17f0ee 100644
              delay,
              property_animation,
              state: AnimationState::Pending,
-@@ -1152,6 +1301,8 @@ impl Transition {
+@@ -1152,6 +1338,8 @@ impl Transition {
              Ok(new_start) => self.property_animation.from = new_start,
              Err(..) => {},
          }
@@ -5572,7 +6026,7 @@ index a5bf56c1..ee17f0ee 100644
      }
  
      /// Whether or not this animation has ended at the provided time. This does
-@@ -1161,6 +1312,12 @@ impl Transition {
+@@ -1161,6 +1349,12 @@ impl Transition {
          time >= self.start_time + (self.property_animation.duration)
      }
  
@@ -5585,7 +6039,7 @@ index a5bf56c1..ee17f0ee 100644
      /// Update the given animation at a given point of progress.
      pub fn calculate_value(&self, time: f64) -> AnimationValue {
          let progress = if time < self.start_time {
-@@ -1759,6 +1916,18 @@ impl DocumentAnimationSet {
+@@ -1759,6 +1953,18 @@ impl DocumentAnimationSet {
      }
  }
  
@@ -5604,7 +6058,7 @@ index a5bf56c1..ee17f0ee 100644
  /// Kick off any new transitions for this node and return all of the properties that are
  /// transitioning. This is at the end of calculating style for a single node.
  pub fn start_transitions_if_applicable(
-@@ -1778,6 +1947,42 @@ pub fn start_transitions_if_applicable(
+@@ -1778,6 +1984,42 @@ pub fn start_transitions_if_applicable(
      // Reversing the transition order here means that transitions defined later in the list
      // have preference, in accordance with the specification.
      //
@@ -5647,7 +6101,7 @@ index a5bf56c1..ee17f0ee 100644
      // TODO: It would be better to be able to do this without having to allocate an array.
      // We should restructure the code or make `transition_properties()` return a reversible
      // iterator in order to avoid the allocation.
-@@ -1795,6 +2000,19 @@ pub fn start_transitions_if_applicable(
+@@ -1795,6 +2037,19 @@ pub fn start_transitions_if_applicable(
          }
  
          properties_that_transition.insert(physical_property);
@@ -5667,7 +6121,7 @@ index a5bf56c1..ee17f0ee 100644
          animation_state.start_transition_if_applicable(
              context,
              &physical_property,
-@@ -1819,19 +2037,30 @@ pub fn maybe_start_animations<E>(
+@@ -1819,19 +2074,30 @@ pub fn maybe_start_animations<E>(
      E: TElement,
  {
      let style = new_style.get_ui();
@@ -5705,7 +6159,7 @@ index a5bf56c1..ee17f0ee 100644
              continue;
          };
  
-@@ -1855,6 +2084,13 @@ pub fn maybe_start_animations<E>(
+@@ -1855,6 +2121,13 @@ pub fn maybe_start_animations<E>(
              AnimationDirection::Normal | AnimationDirection::Alternate => {
                  AnimationDirection::Normal
              },
@@ -5719,11 +6173,14 @@ index a5bf56c1..ee17f0ee 100644
              AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
                  AnimationDirection::Reverse
              },
-@@ -1862,7 +2098,14 @@ pub fn maybe_start_animations<E>(
+@@ -1862,10 +2135,25 @@ pub fn maybe_start_animations<E>(
  
          let now = context.current_time_for_animations;
          let started_at = now + delay;
 -        let starting_progress = (now - started_at) / duration;
+-        let state = match style.animation_play_state_mod(i) {
+-            AnimationPlayState::Paused => AnimationState::Paused(starting_progress),
+-            AnimationPlayState::Running => AnimationState::Pending,
 +        // (Snowlark patch 92: no division by a zero duration)
 +        let starting_progress = if duration > 0. {
 +            (now - started_at) / duration
@@ -5732,25 +6189,89 @@ index a5bf56c1..ee17f0ee 100644
 +        } else {
 +            f64::INFINITY
 +        };
-         let state = match style.animation_play_state_mod(i) {
-             AnimationPlayState::Paused => AnimationState::Paused(starting_progress),
-             AnimationPlayState::Running => AnimationState::Pending,
-@@ -1907,6 +2150,8 @@ pub fn maybe_start_animations<E>(
++        let play_paused = style.animation_play_state_mod(i) == AnimationPlayState::Paused;
++        // (Snowlark patch 118: one on a progress-based timeline has no current time until the
++        // page puts it on its timeline)
++        let timeline = style.animation_timeline_mod(i);
++        let progress_driven = !timeline.is_auto();
++        let state = if progress_driven {
++            AnimationState::Paused(f64::NAN)
++        } else if play_paused {
++            AnimationState::Paused(starting_progress)
++        } else {
++            AnimationState::Pending
+         };
+ 
+         // Determine the set of animating properties. This is not equivalent to the set of changed properties
+@@ -1907,11 +2195,26 @@ pub fn maybe_start_animations<E>(
              current_direction: initial_direction,
              number_of_animating_properties,
              is_new: true,
 +            effect_replaced: false,
 +            no_properties: Default::default(),
++            timeline,
++            progress_timing: None,
++            range: (
++                style.animation_range_start_mod(i),
++                style.animation_range_end_mod(i),
++            ),
++            duration_auto: matches!(
++                style.animation_duration_mod(i),
++                crate::values::generics::animation::AnimationDuration::Auto
++            ),
++            play_paused,
          };
  
          // If we started with a negative delay, make sure we iterate the animation if
-@@ -1922,9 +2167,19 @@ pub fn maybe_start_animations<E>(
+         // the delay moves us past the first iteration.
+-        new_animation.iterate_by(starting_progress);
++        if !progress_driven {
++            new_animation.iterate_by(starting_progress);
++        }
+ 
+         animation_state.dirty = true;
+ 
+@@ -1922,9 +2225,53 @@ pub fn maybe_start_animations<E>(
              }
  
              if new_animation.name == existing_animation.name {
 -                existing_animation
 -                    .update_from_other(&new_animation, context.current_time_for_animations);
 -                return;
++                // (Snowlark patch 118: one that stays progress-driven takes up its new style and
++                // keeps where the page put it; one that changes between a time-based and a
++                // progress-based timeline starts again on its new one)
++                let was_driven = !existing_animation.timeline.is_auto();
++                if was_driven || progress_driven {
++                    if was_driven && progress_driven {
++                        let a = existing_animation;
++                        a.iteration_state = match new_animation.iteration_state {
++                            KeyframesIterationState::Finite(_, max) => {
++                                KeyframesIterationState::Finite(a.current_iteration(), max)
++                            },
++                            KeyframesIterationState::Infinite(_) => {
++                                KeyframesIterationState::Infinite(a.current_iteration())
++                            },
++                        };
++                        a.computed_steps = new_animation.computed_steps;
++                        a.properties_changed = new_animation.properties_changed;
++                        a.number_of_animating_properties =
++                            new_animation.number_of_animating_properties;
++                        a.duration = new_animation.duration;
++                        a.delay = new_animation.delay;
++                        a.fill_mode = new_animation.fill_mode;
++                        a.direction = new_animation.direction;
++                        a.timeline = new_animation.timeline;
++                        a.range = new_animation.range;
++                        a.duration_auto = new_animation.duration_auto;
++                        a.play_paused = new_animation.play_paused;
++                    } else {
++                        let effect_replaced = existing_animation.effect_replaced;
++                        *existing_animation = new_animation;
++                        existing_animation.effect_replaced = effect_replaced;
++                    }
++                    continue 'names;
++                }
 +                // (Snowlark patch 94: an animation whose timing is unchanged takes up its
 +                // keyframes as they are now, CSS Animations 1 §3, and keeps its iteration, state
 +                // and start time; the next name of the list is looked at too)
@@ -6133,7 +6654,7 @@ index 33149544..7845f649 100644
              || self.transform_style == TransformStyle::Preserve3d
      }
 diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
-index 2c1ed975..8d9f3491 100644
+index 2c1ed975..f88583ad 100644
 --- a/servo/selector_parser.rs
 +++ b/servo/selector_parser.rs
 @@ -50,6 +50,10 @@ pub enum PseudoElement {
@@ -6147,10 +6668,14 @@ index 2c1ed975..8d9f3491 100644
  
      // Implemented pseudos. These pseudo elements are representing the
      // elements within an UA shadow DOM, and matching the elements with
-@@ -61,6 +65,60 @@ pub enum PseudoElement {
+@@ -61,6 +65,64 @@ pub enum PseudoElement {
      SliderThumb,
      SliderTrack,
      MozProgressBar,
++    // Snowlark patch: WebVTT §8.2.1, the root of a cue's text (`::cue`) and the WebVTT node
++    // objects in it (`::cue(<selector>)`), in a media element's internal tree.
++    Cue,
++    CueFunction,
 +    // Snowlark patch: the parts of a `progress` and a `meter` element's internal tree.
 +    WebkitProgressInnerElement,
 +    WebkitProgressBar,
@@ -6208,7 +6733,7 @@ index 2c1ed975..8d9f3491 100644
  
      // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
      ServoTextControlInnerContainer,
-@@ -78,6 +136,49 @@ pub enum PseudoElement {
+@@ -78,6 +140,49 @@ pub enum PseudoElement {
  /// The count of all pseudo-elements.
  pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
  
@@ -6258,7 +6783,7 @@ index 2c1ed975..8d9f3491 100644
  impl ToCss for PseudoElement {
      fn to_css<W>(&self, dest: &mut W) -> fmt::Result
      where
-@@ -93,6 +194,9 @@ impl ToCss for PseudoElement {
+@@ -93,6 +198,9 @@ impl ToCss for PseudoElement {
              Backdrop => "::backdrop",
              DetailsContent => "::details-content",
              Marker => "::marker",
@@ -6268,10 +6793,11 @@ index 2c1ed975..8d9f3491 100644
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -100,6 +204,14 @@ impl ToCss for PseudoElement {
+@@ -100,6 +208,15 @@ impl ToCss for PseudoElement {
              SliderTrack => "::slider-track",
              SliderThumb => "::slider-thumb",
              MozProgressBar => "::-moz-progress-bar",
++            Cue | CueFunction => "::cue",
 +            WebkitProgressInnerElement => "::-webkit-progress-inner-element",
 +            WebkitProgressBar => "::-webkit-progress-bar",
 +            WebkitProgressValue => "::-webkit-progress-value",
@@ -6283,7 +6809,7 @@ index 2c1ed975..8d9f3491 100644
              ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
              ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
              ServoAnonymousBox => "::-servo-anonymous-box",
-@@ -108,6 +220,17 @@ impl ToCss for PseudoElement {
+@@ -108,6 +225,17 @@ impl ToCss for PseudoElement {
              ServoAnonymousTableRow => "::-servo-anonymous-table-row",
              ServoTableGrid => "::-servo-table-grid",
              ServoTableWrapper => "::-servo-table-wrapper",
@@ -6301,7 +6827,7 @@ index 2c1ed975..8d9f3491 100644
          })
      }
  }
-@@ -116,6 +239,36 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
+@@ -116,6 +244,41 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
      fn parses_as_element_backed(&self) -> bool {
          matches!(self, Self::DetailsContent)
      }
@@ -6329,6 +6855,11 @@ index 2c1ed975..8d9f3491 100644
 +        matches!(self, Self::Before | Self::After)
 +    }
 +
++    /// Snowlark patch: `::cue(<compound-selector-list>)` (WebVTT §8.2.1).
++    fn takes_selector_argument(&self) -> bool {
++        matches!(self, Self::CueFunction)
++    }
++
 +    /// Snowlark patch: user action pseudo-classes may follow a `::-webkit-` pseudo-element
 +    /// (`::-webkit-scrollbar-thumb:hover`), as in Gecko. (A scroll bar part's style is cascaded
 +    /// without state, so such a rule does not apply to it.)
@@ -6338,7 +6869,7 @@ index 2c1ed975..8d9f3491 100644
  }
  
  /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
-@@ -137,7 +290,8 @@ impl PseudoElement {
+@@ -137,7 +300,8 @@ impl PseudoElement {
  
      /// An array of `None`, one per pseudo-element.
      pub fn pseudo_none_array<T>() -> [Option<T>; PSEUDO_COUNT] {
@@ -6348,7 +6879,7 @@ index 2c1ed975..8d9f3491 100644
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -159,7 +313,17 @@ impl PseudoElement {
+@@ -159,7 +323,17 @@ impl PseudoElement {
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -6367,7 +6898,7 @@ index 2c1ed975..8d9f3491 100644
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -254,12 +418,23 @@ impl PseudoElement {
+@@ -254,12 +428,25 @@ impl PseudoElement {
              | PseudoElement::ColorSwatch
              | PseudoElement::FileSelectorButton
              | PseudoElement::Marker
@@ -6380,6 +6911,8 @@ index 2c1ed975..8d9f3491 100644
              | PseudoElement::SliderThumb
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
++            | PseudoElement::Cue
++            | PseudoElement::CueFunction
 +            | PseudoElement::WebkitProgressInnerElement
 +            | PseudoElement::WebkitProgressBar
 +            | PseudoElement::WebkitProgressValue
@@ -6391,7 +6924,7 @@ index 2c1ed975..8d9f3491 100644
              | PseudoElement::ServoTextControlInnerContainer
              | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
              PseudoElement::ServoAnonymousBox
-@@ -268,6 +443,8 @@ impl PseudoElement {
+@@ -268,6 +455,8 @@ impl PseudoElement {
              | PseudoElement::ServoAnonymousTableRow
              | PseudoElement::ServoTableGrid
              | PseudoElement::ServoTableWrapper => PseudoElementCascadeType::Precomputed,
@@ -6400,11 +6933,13 @@ index 2c1ed975..8d9f3491 100644
          }
      }
  
-@@ -292,7 +469,11 @@ impl PseudoElement {
+@@ -292,7 +481,13 @@ impl PseudoElement {
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
 -            PseudoElement::Selection => PropertyFlags::APPLIES_TO_HIGHLIGHT,
++            // Snowlark patch: WebVTT §8.2.1, the properties that apply to `::cue`.
++            PseudoElement::Cue | PseudoElement::CueFunction => PropertyFlags::APPLIES_TO_CUE,
 +            // Snowlark patch: CSS Pseudo 4 §3.2, the properties that apply to highlights.
 +            PseudoElement::Selection
 +            | PseudoElement::TargetText
@@ -6413,7 +6948,7 @@ index 2c1ed975..8d9f3491 100644
              _ => PropertyFlags::empty(),
          }
      }
-@@ -325,7 +506,16 @@ impl PseudoElement {
+@@ -325,7 +520,16 @@ impl PseudoElement {
      /// Whether this pseudo-element is the ::target-text pseudo.
      #[inline]
      pub fn is_target_text(&self) -> bool {
@@ -6431,10 +6966,12 @@ index 2c1ed975..8d9f3491 100644
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -351,6 +541,14 @@ impl PseudoElement {
+@@ -351,6 +555,16 @@ impl PseudoElement {
                      | Self::SliderThumb
                      | Self::SliderTrack
                      | Self::MozProgressBar
++                    | Self::Cue
++                    | Self::CueFunction
 +                    | Self::WebkitProgressInnerElement
 +                    | Self::WebkitProgressBar
 +                    | Self::WebkitProgressValue
@@ -6446,7 +6983,7 @@ index 2c1ed975..8d9f3491 100644
                      | Self::ServoTextControlInnerContainer
                      | Self::ServoTextControlInnerEditor,
              )
-@@ -383,17 +581,21 @@ pub enum NonTSPseudoClass {
+@@ -383,21 +597,29 @@ pub enum NonTSPseudoClass {
      FocusWithin,
      FocusVisible,
      Fullscreen,
@@ -6468,7 +7005,15 @@ index 2c1ed975..8d9f3491 100644
      MozTopmostModal,
      Open,
      Optional,
-@@ -409,6 +611,177 @@ pub enum NonTSPseudoClass {
+     OutOfRange,
++    /// Snowlark patch: WebVTT §8.2.2, `:past` and `:future`: the WebVTT node objects of a cue
++    /// before and after the current playback position (no element is one yet: they match nothing).
++    Past,
++    Future,
+     PlaceholderShown,
+     PopoverOpen,
+     ReadOnly,
+@@ -409,6 +631,177 @@ pub enum NonTSPseudoClass {
      UserValid,
      Valid,
      Visited,
@@ -6646,7 +7191,7 @@ index 2c1ed975..8d9f3491 100644
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -419,9 +792,17 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
+@@ -419,9 +812,17 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
  
      #[inline]
      fn is_user_action_state(&self) -> bool {
@@ -6665,7 +7210,7 @@ index 2c1ed975..8d9f3491 100644
          )
      }
  
-@@ -441,6 +822,15 @@ impl ToCss for NonTSPseudoClass {
+@@ -441,6 +842,15 @@ impl ToCss for NonTSPseudoClass {
              serialize_identifier(lang, dest)?;
              return dest.write_char(')');
          }
@@ -6681,7 +7226,7 @@ index 2c1ed975..8d9f3491 100644
  
          dest.write_str(match *self {
              Self::Active => ":active",
-@@ -460,6 +850,7 @@ impl ToCss for NonTSPseudoClass {
+@@ -460,6 +870,7 @@ impl ToCss for NonTSPseudoClass {
              Self::FocusVisible => ":focus-visible",
              Self::FocusWithin => ":focus-within",
              Self::Fullscreen => ":fullscreen",
@@ -6689,7 +7234,16 @@ index 2c1ed975..8d9f3491 100644
              Self::Hover => ":hover",
              Self::InRange => ":in-range",
              Self::Indeterminate => ":indeterminate",
-@@ -485,7 +876,7 @@ impl ToCss for NonTSPseudoClass {
+@@ -474,6 +885,8 @@ impl ToCss for NonTSPseudoClass {
+             Self::Open => ":open",
+             Self::Optional => ":optional",
+             Self::OutOfRange => ":out-of-range",
++            Self::Past => ":past",
++            Self::Future => ":future",
+             Self::PlaceholderShown => ":placeholder-shown",
+             Self::PopoverOpen => ":popover-open",
+             Self::ReadOnly => ":read-only",
+@@ -485,7 +898,7 @@ impl ToCss for NonTSPseudoClass {
              Self::UserValid => ":user-valid",
              Self::Valid => ":valid",
              Self::Visited => ":visited",
@@ -6698,7 +7252,7 @@ index 2c1ed975..8d9f3491 100644
          })
      }
  }
-@@ -507,6 +898,7 @@ impl NonTSPseudoClass {
+@@ -507,6 +920,7 @@ impl NonTSPseudoClass {
              Self::FocusVisible => ElementState::FOCUSRING,
              Self::FocusWithin => ElementState::FOCUS_WITHIN,
              Self::Fullscreen => ElementState::FULLSCREEN,
@@ -6706,7 +7260,7 @@ index 2c1ed975..8d9f3491 100644
              Self::Hover => ElementState::HOVER,
              Self::InRange => ElementState::INRANGE,
              Self::Indeterminate => ElementState::INDETERMINATE,
-@@ -531,9 +923,11 @@ impl NonTSPseudoClass {
+@@ -531,9 +945,13 @@ impl NonTSPseudoClass {
              Self::UserValid => ElementState::USER_VALID,
              Self::Valid => ElementState::VALID,
              Self::Visited => ElementState::VISITED,
@@ -6717,11 +7271,13 @@ index 2c1ed975..8d9f3491 100644
 +            | Self::Lang(_)
 +            | Self::Dir(_)
 +            | Self::ServoNonZeroBorder
++            | Self::Past
++            | Self::Future
 +            | Self::Scrollbar(_) => ElementState::empty(),
          }
      }
  
-@@ -544,7 +938,8 @@ impl NonTSPseudoClass {
+@@ -544,7 +962,8 @@ impl NonTSPseudoClass {
  
      /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
      pub fn needs_cache_revalidation(&self) -> bool {
@@ -6731,7 +7287,7 @@ index 2c1ed975..8d9f3491 100644
      }
  }
  
-@@ -567,6 +962,10 @@ pub struct ExtraMatchingData<'a> {
+@@ -567,6 +986,10 @@ pub struct ExtraMatchingData<'a> {
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -6742,7 +7298,7 @@ index 2c1ed975..8d9f3491 100644
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -597,6 +996,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -597,6 +1020,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
          true
      }
  
@@ -6756,7 +7312,7 @@ index 2c1ed975..8d9f3491 100644
      #[inline]
      fn parse_has(&self) -> bool {
          crate::pref!("layout.css.has-selector.enabled")
-@@ -631,6 +1037,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -631,6 +1061,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "focus-visible" => NonTSPseudoClass::FocusVisible,
              "focus-within" => NonTSPseudoClass::FocusWithin,
              "fullscreen" => NonTSPseudoClass::Fullscreen,
@@ -6764,7 +7320,16 @@ index 2c1ed975..8d9f3491 100644
              "hover" => NonTSPseudoClass::Hover,
              "in-range" => NonTSPseudoClass::InRange,
              "indeterminate" => NonTSPseudoClass::Indeterminate,
-@@ -650,6 +1057,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -642,6 +1073,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+             "out-of-range" => NonTSPseudoClass::OutOfRange,
+             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
+             "popover-open" => NonTSPseudoClass::PopoverOpen,
++            "past" => NonTSPseudoClass::Past,
++            "future" => NonTSPseudoClass::Future,
+             "read-only" => NonTSPseudoClass::ReadOnly,
+             "read-write" => NonTSPseudoClass::ReadWrite,
+             "required" => NonTSPseudoClass::Required,
+@@ -650,6 +1083,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
              "visited" => NonTSPseudoClass::Visited,
@@ -6776,7 +7341,7 @@ index 2c1ed975..8d9f3491 100644
              "-moz-inert" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -677,7 +1089,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -677,7 +1115,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  NonTSPseudoClass::ServoNonZeroBorder
              },
@@ -6788,7 +7353,7 @@ index 2c1ed975..8d9f3491 100644
          };
  
          Ok(pseudo_class)
-@@ -687,12 +1102,17 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -687,12 +1128,17 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -6808,7 +7373,20 @@ index 2c1ed975..8d9f3491 100644
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-@@ -714,6 +1134,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -703,6 +1149,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+         Ok(pseudo_class)
+     }
+ 
++    /// Snowlark patch: `::cue(<compound-selector-list>)` (WebVTT §8.2.1).
++    fn pseudo_element_with_selector_argument(&self, name: &str) -> Option<PseudoElement> {
++        name.eq_ignore_ascii_case("cue")
++            .then_some(PseudoElement::CueFunction)
++    }
++
+     fn parse_pseudo_element(&self, name: &str) -> Result<PseudoElement, ParseError> {
+         use self::PseudoElement::*;
+         let pseudo_element = match_ignore_ascii_case! { &name,
+@@ -714,6 +1166,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -6818,10 +7396,11 @@ index 2c1ed975..8d9f3491 100644
              "details-content" => DetailsContent,
              "color-swatch" => ColorSwatch,
              "placeholder" => Placeholder,
-@@ -733,6 +1156,14 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -733,6 +1188,15 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "slider-thumb" => SliderThumb,
              "slider-track" => SliderTrack,
              "-moz-progress-bar" => MozProgressBar,
++            "cue" => Cue,
 +            "-webkit-progress-inner-element" => WebkitProgressInnerElement,
 +            "-webkit-progress-bar" => WebkitProgressBar,
 +            "-webkit-progress-value" => WebkitProgressValue,
@@ -6833,7 +7412,7 @@ index 2c1ed975..8d9f3491 100644
              "-servo-anonymous-box" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,7 +1200,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -769,7 +1233,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  ServoTableWrapper
              },

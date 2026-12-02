@@ -718,6 +718,37 @@ The patches below were written on 0.22.0 and carried to 0.24.0 by a three-way me
 114. **Intrinsic tracks in `repeat(auto-fill | auto-fit, ...)`** (css-grid-3 §3.1.1, `values/specified/grid.rs`
    `TrackRepeat::parse_with_repeat_type`): while `layout.css.display-grid-lanes.enabled` is on, an
    `<auto-repeat>` takes any `<track-size>`; the tracks outside it must still be fixed sizes.
+115. **`perspective` and `transform` are zoom-dependent** (`properties/data.py`): their computed lengths are
+   zoomed like the others, so an explicitly inherited value is zoomed again by the inheriting element's
+   effective zoom (CSS Viewport 1 §zoom) instead of keeping the parent's zoomed length.
+116. **Scroll-driven Animations 1's timeline properties in the servo build** (`properties/longhands.toml`,
+   `properties/shorthands.toml`, `properties/shorthands.rs`): `scroll-timeline-name`, `scroll-timeline-axis`,
+   `view-timeline-name`, `view-timeline-axis`, `view-timeline-inset`, `timeline-scope` and the
+   `scroll-timeline`, `view-timeline` and `animation-range` shorthands lose their gecko-only lines and
+   take the servo build's `layout.css.scroll-driven-animations.enabled` preference, as
+   `animation-timeline` and `animation-range-start`/`-end` already did.
+117. **The starting style in the servo build** (CSS Transitions 2 §3.1, `matching.rs`): an element or `::before`/
+   `::after` with no before-change style (no style in the previous style change event, or `display: none` there)
+   whose new style specifies transitions has its starting style resolved (its rules with the `@starting-style`
+   ones included, `resolve_starting_style`, as the gecko build already did), and its transitions start from it
+   unless it is `display: none`. The `::before`/`::after` of a `display: none` element generate no box: their
+   transitions and animations are canceled, the transition and animation rule nodes a recascade from their old
+   rules carries are taken out, and they have no before-change style when the element is displayed again.
+118. **CSS animations on progress-based timelines in the servo build** (CSS Animations 2 §3, Scroll-driven
+   Animations 1 §4; `servo/animation.rs`, `properties/properties.mako.rs`): an `Animation` keeps its computed
+   `animation-timeline`, `animation-range-start`/`-end`, whether its duration is `auto` and its
+   `animation-play-state`. One whose timeline is not `auto` starts held with no current time (`Paused(NaN)`, which
+   applies nothing) and is moved only by its embedder (`progress_timing`: its delay and iteration duration in the
+   timeline's units); a new style updates its keyframes, timing and range in place, and a change between a
+   time-based and a progress-based timeline starts it again. `animations_equals` compares the timelines and ranges
+   too, so a change of them alone updates the animations.
+119. **`::cue`, `::cue()`, `:past` and `:future` in the servo build** (`servo/selector_parser.rs`,
+   `selector_map.rs`; WebVTT §8.2): `PseudoElement::Cue` (`::cue`) and `CueFunction` (`::cue(...)`, whose
+   argument the selectors crate keeps as an `:is()` in the pseudo-element's compound) are implemented,
+   element-backed pseudo-elements with the `APPLIES_TO_CUE` property restriction. `:past` and `:future` parse
+   and match no element yet. A selector's buckets in the rule hash come from its originating compound only
+   (`find_bucket`): a pseudo-element's compound is matched against the element that stands for it, while rules
+   are looked up by the originating element.
 
 To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 still lacks, and run `cargo test -p snowlark-style`.
