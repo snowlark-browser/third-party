@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..cb624436
+index 00000000..ffa56e92
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,754 @@
+@@ -0,0 +1,766 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1134,6 +1134,18 @@ index 00000000..cb624436
 +   and match no element yet. A selector's buckets in the rule hash come from its originating compound only
 +   (`find_bucket`): a pseudo-element's compound is matched against the element that stands for it, while rules
 +   are looked up by the originating element.
++120. **A media element's text track display parts** (`servo/selector_parser.rs`; WebVTT §7):
++   `::-webkit-media-text-track-container`, `::-webkit-media-text-track-display`, `::-webkit-media-text-track-region`
++   and `::-webkit-media-text-track-region-container` are implemented, element-backed pseudo-elements with a lazy
++   cascade, matched by the elements of a video's internal tree that hold its captions (the container over the
++   video, each cue's box, a region and the box of its cues). `:past` and `:future` match the WebVTT node objects
++   by the playback position.
++121. **The style sheets of a WebVTT file** (`dom.rs` `TElement::vtt_embedded_cascade_data`, `rule_collector.rs`
++   `collect_vtt_embedded_rules`, `selector_map.rs` `get_matching_rules_in_full`, `sharing/mod.rs`; WebVTT §6.1 STYLE
++   blocks, §7.4): an element of a cue's display gives the cascade data of its file's sheets. Their rules are taken
++   from every bucket and matched in full with the selector crate's hypothetical originating element (selectors
++   patch 4), right after the document's author rules, at the style attribute's place among them. Elements of
++   different files' cues do not share styles.
 +
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
@@ -1644,7 +1656,7 @@ index 69dc37b6..abbe3220 100644
 +    }
 +}
 diff --git a/dom.rs b/dom.rs
-index bf28e55c..da84c90a 100644
+index bf28e55c..fab9e61f 100644
 --- a/dom.rs
 +++ b/dom.rs
 @@ -530,6 +530,41 @@ pub trait TElement:
@@ -1689,7 +1701,26 @@ index bf28e55c..da84c90a 100644
      /// Get this element's state, for non-tree-structural pseudos.
      fn state(&self) -> ElementState;
  
-@@ -806,6 +841,16 @@ pub trait TElement:
+@@ -698,6 +733,18 @@ pub trait TElement:
+         None
+     }
+ 
++    /// Snowlark patch: the cascade data of the style sheets embedded in the WebVTT file whose
++    /// cue this element (a `::cue` or `::cue()` element of a media element's text track display)
++    /// shows (WebVTT §6.1 STYLE blocks). Their rules are matched as if the originating element
++    /// were the only, empty element of a document of its own (WebVTT §7.4), and apply after the
++    /// document's author rules.
++    fn vtt_embedded_cascade_data<'a>(&self) -> Option<&'a CascadeData>
++    where
++        Self: 'a,
++    {
++        None
++    }
++
+     /// Atomically stores the number of children of this node that we will
+     /// need to process during bottom-up traversal.
+     fn store_children_to_process(&self, n: isize);
+@@ -806,6 +853,16 @@ pub trait TElement:
          cur
      }
  
@@ -1706,7 +1737,7 @@ index bf28e55c..da84c90a 100644
      /// Executes the callback for each applicable style rule data which isn't
      /// the main document's data (which stores UA / author rules).
      ///
-@@ -927,6 +972,14 @@ pub trait TElement:
+@@ -927,6 +984,14 @@ pub trait TElement:
          V: Push<ApplicableDeclarationBlock<'a>>,
          Self: 'a;
  
@@ -5540,6 +5571,85 @@ index b36aadab..ee1686f0 100644
  /// A TLS cache from rules matched to computed values.
  pub struct RuleCache {
      // FIXME(emilio): Consider using LRUCache or something like that?
+diff --git a/rule_collector.rs b/rule_collector.rs
+index 586237b3..b80d41bf 100644
+--- a/rule_collector.rs
++++ b/rule_collector.rs
+@@ -4,7 +4,9 @@
+ 
+ //! Collects a series of applicable rules for a given element.
+ 
+-use crate::applicable_declarations::{ApplicableDeclarationBlock, ApplicableDeclarationList};
++use crate::applicable_declarations::{
++    ApplicableDeclarationBlock, ApplicableDeclarationList, CascadePriority,
++};
+ use crate::dom::{TElement, TNode, TShadowRoot};
+ use crate::properties::{AnimationDeclarations, PropertyDeclarationBlock};
+ use crate::rule_tree::{CascadeLevel, CascadeOrigin, ShadowCascadeOrder, StyleSourceBorrow};
+@@ -485,6 +487,55 @@ where
+         }
+     }
+ 
++    /// Snowlark patch: the rules of the style sheets embedded in a WebVTT file (WebVTT §6.1 STYLE
++    /// blocks) for the `::cue` and `::cue()` elements of its cues. They are matched with the
++    /// originating element taken to be the only, empty element of a document of its own (WebVTT
++    /// §7.4: no name, namespace, attributes, parent or siblings), so they are looked up in every
++    /// bucket, not by the media element's features. They win over the document's author rules,
++    /// as a style attribute does.
++    fn collect_vtt_embedded_rules(&mut self) {
++        let Some(cascade_data) = self.element.vtt_embedded_cascade_data() else {
++            return;
++        };
++        let Some(map) = cascade_data.normal_rules(self.pseudo_elements) else {
++            return;
++        };
++        let cascade_level = CascadeLevel::same_tree_author_normal();
++        let start = self.rules.len();
++        self.in_tree(None, |collector| {
++            let element = collector.element;
++            collector.context.hypothetical_originating = true;
++            let buckets = std::iter::once(&map.root[..])
++                .chain(map.id_hash.iter().map(|(_, r)| &r[..]))
++                .chain(map.class_hash.iter().map(|(_, r)| &r[..]))
++                .chain(map.local_name_hash.values().map(|r| &r[..]))
++                .chain(map.attribute_hash.values().map(|r| &r[..]))
++                .chain(map.namespace_hash.values().map(|r| &r[..]))
++                .chain([&map.rare_pseudo_classes[..], &map.other[..]]);
++            for rules in buckets {
++                SelectorMap::get_matching_rules_in_full(
++                    element,
++                    rules,
++                    collector.rules,
++                    collector.context,
++                    cascade_level,
++                    cascade_data,
++                    collector.stylist,
++                );
++            }
++            collector.context.hypothetical_originating = false;
++            // Ordered as the style attribute is, after every layer of the document's rules
++            // (then by specificity and source order among themselves, as sorted below).
++            for block in &mut collector.rules[start..] {
++                block.cascade_priority = CascadePriority::new(
++                    cascade_level,
++                    LayerOrder::style_attribute(),
++                    block.cascade_priority.flags(),
++                );
++            }
++        });
++    }
++
+     fn collect_style_attribute(&mut self) {
+         if let Some(sa) = self.style_attribute {
+             self.rules
+@@ -548,6 +599,7 @@ where
+         self.collect_host_and_slotted_rules();
+         self.collect_rules_from_containing_shadow_tree();
+         self.collect_document_author_rules();
++        self.collect_vtt_embedded_rules();
+         self.collect_style_attribute();
+         self.collect_part_rules_from_outer_trees();
+         self.collect_animation_rules();
 diff --git a/scoped_tls.rs b/scoped_tls.rs
 index 0b1cd33f..27205a6d 100644
 --- a/scoped_tls.rs
@@ -5571,10 +5681,54 @@ index 0b1cd33f..27205a6d 100644
  
      /// Return an immutable reference to the `Option<T>` that this thread owns.
 diff --git a/selector_map.rs b/selector_map.rs
-index d5cb851d..17c6d95d 100644
+index d5cb851d..df0b90e5 100644
 --- a/selector_map.rs
 +++ b/selector_map.rs
-@@ -843,6 +843,11 @@ fn specific_bucket_for<'a>(
+@@ -388,6 +388,43 @@ impl SelectorMap<Rule> {
+             ));
+         }
+     }
++
++    /// Snowlark patch: as `get_matching_rules`, with each rule's selector matched in full, for
++    /// rules not looked up by the element's features (what their bucket proved does not hold).
++    pub(crate) fn get_matching_rules_in_full<'a, E>(
++        element: E,
++        rules: &'a [Rule],
++        matching_rules: &mut ApplicableDeclarationList<'a>,
++        matching_context: &mut MatchingContext<E::Impl>,
++        cascade_level: CascadeLevel,
++        cascade_data: &'a CascadeData,
++        stylist: &Stylist,
++    ) where
++        E: TElement,
++    {
++        use selectors::matching::{SubjectOrPseudoElement, matches_complex_selector};
++        for rule in rules {
++            if !matches_complex_selector(
++                rule.selector.iter(),
++                element,
++                matching_context,
++                SubjectOrPseudoElement::Yes,
++            )
++            .to_bool(true)
++            {
++                continue;
++            }
++            SelectorMap::get_matching_rules(
++                element,
++                std::slice::from_ref(rule),
++                matching_rules,
++                matching_context,
++                cascade_level,
++                cascade_data,
++                stylist,
++            );
++        }
++    }
+ }
+ 
+ impl<T: SelectorMapEntry> SelectorMap<T> {
+@@ -843,6 +880,11 @@ fn specific_bucket_for<'a>(
                  /* nested = */ true,
              )
          },
@@ -5586,7 +5740,7 @@ index d5cb851d..17c6d95d 100644
          Component::Host(ref selector) => {
              // Even tho we bucket shadow host rules in shadow trees, this rule could be in the
              // document.
-@@ -945,6 +950,7 @@ fn find_bucket<'a>(
+@@ -945,6 +987,7 @@ fn find_bucket<'a>(
      let mut current_bucket = Bucket::Universal;
  
      loop {
@@ -5594,7 +5748,7 @@ index d5cb851d..17c6d95d 100644
          for ss in &mut iter {
              let new_bucket =
                  specific_bucket_for(ss, quirks_mode, disjoint_buckets, bucket_matches, nested);
-@@ -963,7 +969,19 @@ fn find_bucket<'a>(
+@@ -963,7 +1006,19 @@ fn find_bucket<'a>(
          // pseudo-classes may appear before them.
          match iter.next_sequence() {
              None => break,
@@ -6654,7 +6808,7 @@ index 33149544..7845f649 100644
              || self.transform_style == TransformStyle::Preserve3d
      }
 diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
-index 2c1ed975..f88583ad 100644
+index 2c1ed975..55d20f3a 100644
 --- a/servo/selector_parser.rs
 +++ b/servo/selector_parser.rs
 @@ -50,6 +50,10 @@ pub enum PseudoElement {
@@ -6668,7 +6822,7 @@ index 2c1ed975..f88583ad 100644
  
      // Implemented pseudos. These pseudo elements are representing the
      // elements within an UA shadow DOM, and matching the elements with
-@@ -61,6 +65,64 @@ pub enum PseudoElement {
+@@ -61,6 +65,70 @@ pub enum PseudoElement {
      SliderThumb,
      SliderTrack,
      MozProgressBar,
@@ -6676,6 +6830,12 @@ index 2c1ed975..f88583ad 100644
 +    // objects in it (`::cue(<selector>)`), in a media element's internal tree.
 +    Cue,
 +    CueFunction,
++    // Snowlark patch: a media element's text track display (WebVTT §7): the container over the
++    // video, the box of each cue, a region's box and the box in it that holds its cues.
++    WebkitMediaTextTrackContainer,
++    WebkitMediaTextTrackDisplay,
++    WebkitMediaTextTrackRegion,
++    WebkitMediaTextTrackRegionContainer,
 +    // Snowlark patch: the parts of a `progress` and a `meter` element's internal tree.
 +    WebkitProgressInnerElement,
 +    WebkitProgressBar,
@@ -6733,7 +6893,7 @@ index 2c1ed975..f88583ad 100644
  
      // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
      ServoTextControlInnerContainer,
-@@ -78,6 +140,49 @@ pub enum PseudoElement {
+@@ -78,6 +146,49 @@ pub enum PseudoElement {
  /// The count of all pseudo-elements.
  pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
  
@@ -6783,7 +6943,7 @@ index 2c1ed975..f88583ad 100644
  impl ToCss for PseudoElement {
      fn to_css<W>(&self, dest: &mut W) -> fmt::Result
      where
-@@ -93,6 +198,9 @@ impl ToCss for PseudoElement {
+@@ -93,6 +204,9 @@ impl ToCss for PseudoElement {
              Backdrop => "::backdrop",
              DetailsContent => "::details-content",
              Marker => "::marker",
@@ -6793,11 +6953,15 @@ index 2c1ed975..f88583ad 100644
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -100,6 +208,15 @@ impl ToCss for PseudoElement {
+@@ -100,6 +214,19 @@ impl ToCss for PseudoElement {
              SliderTrack => "::slider-track",
              SliderThumb => "::slider-thumb",
              MozProgressBar => "::-moz-progress-bar",
 +            Cue | CueFunction => "::cue",
++            WebkitMediaTextTrackContainer => "::-webkit-media-text-track-container",
++            WebkitMediaTextTrackDisplay => "::-webkit-media-text-track-display",
++            WebkitMediaTextTrackRegion => "::-webkit-media-text-track-region",
++            WebkitMediaTextTrackRegionContainer => "::-webkit-media-text-track-region-container",
 +            WebkitProgressInnerElement => "::-webkit-progress-inner-element",
 +            WebkitProgressBar => "::-webkit-progress-bar",
 +            WebkitProgressValue => "::-webkit-progress-value",
@@ -6809,7 +6973,7 @@ index 2c1ed975..f88583ad 100644
              ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
              ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
              ServoAnonymousBox => "::-servo-anonymous-box",
-@@ -108,6 +225,17 @@ impl ToCss for PseudoElement {
+@@ -108,6 +235,17 @@ impl ToCss for PseudoElement {
              ServoAnonymousTableRow => "::-servo-anonymous-table-row",
              ServoTableGrid => "::-servo-table-grid",
              ServoTableWrapper => "::-servo-table-wrapper",
@@ -6827,7 +6991,7 @@ index 2c1ed975..f88583ad 100644
          })
      }
  }
-@@ -116,6 +244,41 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
+@@ -116,6 +254,41 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
      fn parses_as_element_backed(&self) -> bool {
          matches!(self, Self::DetailsContent)
      }
@@ -6869,7 +7033,7 @@ index 2c1ed975..f88583ad 100644
  }
  
  /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
-@@ -137,7 +300,8 @@ impl PseudoElement {
+@@ -137,7 +310,8 @@ impl PseudoElement {
  
      /// An array of `None`, one per pseudo-element.
      pub fn pseudo_none_array<T>() -> [Option<T>; PSEUDO_COUNT] {
@@ -6879,7 +7043,7 @@ index 2c1ed975..f88583ad 100644
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -159,7 +323,17 @@ impl PseudoElement {
+@@ -159,7 +333,17 @@ impl PseudoElement {
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -6898,7 +7062,7 @@ index 2c1ed975..f88583ad 100644
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -254,12 +428,25 @@ impl PseudoElement {
+@@ -254,12 +438,29 @@ impl PseudoElement {
              | PseudoElement::ColorSwatch
              | PseudoElement::FileSelectorButton
              | PseudoElement::Marker
@@ -6913,6 +7077,10 @@ index 2c1ed975..f88583ad 100644
              | PseudoElement::MozProgressBar
 +            | PseudoElement::Cue
 +            | PseudoElement::CueFunction
++            | PseudoElement::WebkitMediaTextTrackContainer
++            | PseudoElement::WebkitMediaTextTrackDisplay
++            | PseudoElement::WebkitMediaTextTrackRegion
++            | PseudoElement::WebkitMediaTextTrackRegionContainer
 +            | PseudoElement::WebkitProgressInnerElement
 +            | PseudoElement::WebkitProgressBar
 +            | PseudoElement::WebkitProgressValue
@@ -6924,7 +7092,7 @@ index 2c1ed975..f88583ad 100644
              | PseudoElement::ServoTextControlInnerContainer
              | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
              PseudoElement::ServoAnonymousBox
-@@ -268,6 +455,8 @@ impl PseudoElement {
+@@ -268,6 +469,8 @@ impl PseudoElement {
              | PseudoElement::ServoAnonymousTableRow
              | PseudoElement::ServoTableGrid
              | PseudoElement::ServoTableWrapper => PseudoElementCascadeType::Precomputed,
@@ -6933,7 +7101,7 @@ index 2c1ed975..f88583ad 100644
          }
      }
  
-@@ -292,7 +481,13 @@ impl PseudoElement {
+@@ -292,7 +495,13 @@ impl PseudoElement {
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -6948,7 +7116,7 @@ index 2c1ed975..f88583ad 100644
              _ => PropertyFlags::empty(),
          }
      }
-@@ -325,7 +520,16 @@ impl PseudoElement {
+@@ -325,7 +534,16 @@ impl PseudoElement {
      /// Whether this pseudo-element is the ::target-text pseudo.
      #[inline]
      pub fn is_target_text(&self) -> bool {
@@ -6966,12 +7134,16 @@ index 2c1ed975..f88583ad 100644
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -351,6 +555,16 @@ impl PseudoElement {
+@@ -351,6 +569,20 @@ impl PseudoElement {
                      | Self::SliderThumb
                      | Self::SliderTrack
                      | Self::MozProgressBar
 +                    | Self::Cue
 +                    | Self::CueFunction
++                    | Self::WebkitMediaTextTrackContainer
++                    | Self::WebkitMediaTextTrackDisplay
++                    | Self::WebkitMediaTextTrackRegion
++                    | Self::WebkitMediaTextTrackRegionContainer
 +                    | Self::WebkitProgressInnerElement
 +                    | Self::WebkitProgressBar
 +                    | Self::WebkitProgressValue
@@ -6983,7 +7155,7 @@ index 2c1ed975..f88583ad 100644
                      | Self::ServoTextControlInnerContainer
                      | Self::ServoTextControlInnerEditor,
              )
-@@ -383,21 +597,29 @@ pub enum NonTSPseudoClass {
+@@ -383,21 +615,29 @@ pub enum NonTSPseudoClass {
      FocusWithin,
      FocusVisible,
      Fullscreen,
@@ -7013,7 +7185,7 @@ index 2c1ed975..f88583ad 100644
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -409,6 +631,177 @@ pub enum NonTSPseudoClass {
+@@ -409,6 +649,177 @@ pub enum NonTSPseudoClass {
      UserValid,
      Valid,
      Visited,
@@ -7191,7 +7363,7 @@ index 2c1ed975..f88583ad 100644
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -419,9 +812,17 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
+@@ -419,9 +830,17 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
  
      #[inline]
      fn is_user_action_state(&self) -> bool {
@@ -7210,7 +7382,7 @@ index 2c1ed975..f88583ad 100644
          )
      }
  
-@@ -441,6 +842,15 @@ impl ToCss for NonTSPseudoClass {
+@@ -441,6 +860,15 @@ impl ToCss for NonTSPseudoClass {
              serialize_identifier(lang, dest)?;
              return dest.write_char(')');
          }
@@ -7226,7 +7398,7 @@ index 2c1ed975..f88583ad 100644
  
          dest.write_str(match *self {
              Self::Active => ":active",
-@@ -460,6 +870,7 @@ impl ToCss for NonTSPseudoClass {
+@@ -460,6 +888,7 @@ impl ToCss for NonTSPseudoClass {
              Self::FocusVisible => ":focus-visible",
              Self::FocusWithin => ":focus-within",
              Self::Fullscreen => ":fullscreen",
@@ -7234,7 +7406,7 @@ index 2c1ed975..f88583ad 100644
              Self::Hover => ":hover",
              Self::InRange => ":in-range",
              Self::Indeterminate => ":indeterminate",
-@@ -474,6 +885,8 @@ impl ToCss for NonTSPseudoClass {
+@@ -474,6 +903,8 @@ impl ToCss for NonTSPseudoClass {
              Self::Open => ":open",
              Self::Optional => ":optional",
              Self::OutOfRange => ":out-of-range",
@@ -7243,7 +7415,7 @@ index 2c1ed975..f88583ad 100644
              Self::PlaceholderShown => ":placeholder-shown",
              Self::PopoverOpen => ":popover-open",
              Self::ReadOnly => ":read-only",
-@@ -485,7 +898,7 @@ impl ToCss for NonTSPseudoClass {
+@@ -485,7 +916,7 @@ impl ToCss for NonTSPseudoClass {
              Self::UserValid => ":user-valid",
              Self::Valid => ":valid",
              Self::Visited => ":visited",
@@ -7252,7 +7424,7 @@ index 2c1ed975..f88583ad 100644
          })
      }
  }
-@@ -507,6 +920,7 @@ impl NonTSPseudoClass {
+@@ -507,6 +938,7 @@ impl NonTSPseudoClass {
              Self::FocusVisible => ElementState::FOCUSRING,
              Self::FocusWithin => ElementState::FOCUS_WITHIN,
              Self::Fullscreen => ElementState::FULLSCREEN,
@@ -7260,7 +7432,7 @@ index 2c1ed975..f88583ad 100644
              Self::Hover => ElementState::HOVER,
              Self::InRange => ElementState::INRANGE,
              Self::Indeterminate => ElementState::INDETERMINATE,
-@@ -531,9 +945,13 @@ impl NonTSPseudoClass {
+@@ -531,9 +963,13 @@ impl NonTSPseudoClass {
              Self::UserValid => ElementState::USER_VALID,
              Self::Valid => ElementState::VALID,
              Self::Visited => ElementState::VISITED,
@@ -7277,7 +7449,7 @@ index 2c1ed975..f88583ad 100644
          }
      }
  
-@@ -544,7 +962,8 @@ impl NonTSPseudoClass {
+@@ -544,7 +980,8 @@ impl NonTSPseudoClass {
  
      /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
      pub fn needs_cache_revalidation(&self) -> bool {
@@ -7287,7 +7459,7 @@ index 2c1ed975..f88583ad 100644
      }
  }
  
-@@ -567,6 +986,10 @@ pub struct ExtraMatchingData<'a> {
+@@ -567,6 +1004,10 @@ pub struct ExtraMatchingData<'a> {
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -7298,7 +7470,7 @@ index 2c1ed975..f88583ad 100644
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -597,6 +1020,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -597,6 +1038,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
          true
      }
  
@@ -7312,7 +7484,7 @@ index 2c1ed975..f88583ad 100644
      #[inline]
      fn parse_has(&self) -> bool {
          crate::pref!("layout.css.has-selector.enabled")
-@@ -631,6 +1061,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -631,6 +1079,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "focus-visible" => NonTSPseudoClass::FocusVisible,
              "focus-within" => NonTSPseudoClass::FocusWithin,
              "fullscreen" => NonTSPseudoClass::Fullscreen,
@@ -7320,7 +7492,7 @@ index 2c1ed975..f88583ad 100644
              "hover" => NonTSPseudoClass::Hover,
              "in-range" => NonTSPseudoClass::InRange,
              "indeterminate" => NonTSPseudoClass::Indeterminate,
-@@ -642,6 +1073,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -642,6 +1091,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "out-of-range" => NonTSPseudoClass::OutOfRange,
              "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
              "popover-open" => NonTSPseudoClass::PopoverOpen,
@@ -7329,7 +7501,7 @@ index 2c1ed975..f88583ad 100644
              "read-only" => NonTSPseudoClass::ReadOnly,
              "read-write" => NonTSPseudoClass::ReadWrite,
              "required" => NonTSPseudoClass::Required,
-@@ -650,6 +1083,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -650,6 +1101,11 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
              "visited" => NonTSPseudoClass::Visited,
@@ -7341,7 +7513,7 @@ index 2c1ed975..f88583ad 100644
              "-moz-inert" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -677,7 +1115,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -677,7 +1133,10 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  NonTSPseudoClass::ServoNonZeroBorder
              },
@@ -7353,7 +7525,7 @@ index 2c1ed975..f88583ad 100644
          };
  
          Ok(pseudo_class)
-@@ -687,12 +1128,17 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -687,12 +1146,17 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -7373,7 +7545,7 @@ index 2c1ed975..f88583ad 100644
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-@@ -703,6 +1149,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -703,6 +1167,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
          Ok(pseudo_class)
      }
  
@@ -7386,7 +7558,7 @@ index 2c1ed975..f88583ad 100644
      fn parse_pseudo_element(&self, name: &str) -> Result<PseudoElement, ParseError> {
          use self::PseudoElement::*;
          let pseudo_element = match_ignore_ascii_case! { &name,
-@@ -714,6 +1166,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -714,6 +1184,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -7396,11 +7568,15 @@ index 2c1ed975..f88583ad 100644
              "details-content" => DetailsContent,
              "color-swatch" => ColorSwatch,
              "placeholder" => Placeholder,
-@@ -733,6 +1188,15 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -733,6 +1206,19 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
              "slider-thumb" => SliderThumb,
              "slider-track" => SliderTrack,
              "-moz-progress-bar" => MozProgressBar,
 +            "cue" => Cue,
++            "-webkit-media-text-track-container" => WebkitMediaTextTrackContainer,
++            "-webkit-media-text-track-display" => WebkitMediaTextTrackDisplay,
++            "-webkit-media-text-track-region" => WebkitMediaTextTrackRegion,
++            "-webkit-media-text-track-region-container" => WebkitMediaTextTrackRegionContainer,
 +            "-webkit-progress-inner-element" => WebkitProgressInnerElement,
 +            "-webkit-progress-bar" => WebkitProgressBar,
 +            "-webkit-progress-value" => WebkitProgressValue,
@@ -7412,7 +7588,7 @@ index 2c1ed975..f88583ad 100644
              "-servo-anonymous-box" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,7 +1233,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+@@ -769,7 +1255,25 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                  }
                  ServoTableWrapper
              },
@@ -7495,7 +7671,7 @@ index f0678fb7..ff8dd51a 100644
  
  /// Whether two elements have the same style attribute.
 diff --git a/sharing/mod.rs b/sharing/mod.rs
-index 931f5dd4..7d2f19cf 100644
+index 931f5dd4..2a4a1902 100644
 --- a/sharing/mod.rs
 +++ b/sharing/mod.rs
 @@ -67,7 +67,7 @@
@@ -7610,7 +7786,30 @@ index 931f5dd4..7d2f19cf 100644
          // We do not ignore visited state here, because Gecko needs to store
          // extra bits on visited styles, so these contexts cannot be shared.
          if target.element.state() != candidate.state() {
-@@ -862,16 +892,6 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -839,6 +869,22 @@ impl<E: TElement> StyleSharingCache<E> {
+             return None;
+         }
+ 
++        // Snowlark patch: the cues of different WebVTT files match the style sheets embedded in
++        // their own file.
++        if !std::ptr::eq(
++            target
++                .element
++                .vtt_embedded_cascade_data()
++                .map_or(std::ptr::null(), |d| d as *const _),
++            candidate
++                .element
++                .vtt_embedded_cascade_data()
++                .map_or(std::ptr::null(), |d| d as *const _),
++        ) {
++            trace!("Miss: Different WebVTT embedded style sheets");
++            return None;
++        }
++
+         if target.element.has_animations(shared_context)
+             || candidate.element.has_animations(shared_context)
+         {
+@@ -862,16 +908,6 @@ impl<E: TElement> StyleSharingCache<E> {
              return None;
          }
  
@@ -7627,7 +7826,7 @@ index 931f5dd4..7d2f19cf 100644
          if !checks::have_same_parts(target, candidate) {
              trace!("Miss: Shadow parts");
              return None;
-@@ -922,7 +942,10 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -922,7 +958,10 @@ impl<E: TElement> StyleSharingCache<E> {
          dom_depth: usize,
      ) -> Option<PrimaryStyle> {
          debug_assert_eq!(target.as_node().depth(), dom_depth);
@@ -7639,7 +7838,7 @@ index 931f5dd4..7d2f19cf 100644
              return None;
          }
  
-@@ -933,7 +956,7 @@ impl<E: TElement> StyleSharingCache<E> {
+@@ -933,7 +972,7 @@ impl<E: TElement> StyleSharingCache<E> {
  
          cache.entries.lookup(|candidate| {
              debug_assert_ne!(candidate.element, target);

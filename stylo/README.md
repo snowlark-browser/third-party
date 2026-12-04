@@ -12,7 +12,7 @@ CSS engine of Servo and Firefox, with changes for Snowlark.
 
 ## Contents
 
-- The complete source of the `stylo` crate as it is built into Snowlark (source revision 5706cb8ac4c7), including the
+- The complete source of the `stylo` crate as it is built into Snowlark (source revision 5bd97de3d17a), including the
   files that are unchanged from the release.
 - `CHANGES.diff`: every change from the unmodified release to this source, as one diff.
 - `SNOWLARK-PATCHES.md`: the list of changes with the reason for each. In the source, each change
@@ -737,6 +737,18 @@ The other Stylo crates Snowlark uses (`selectors`, `stylo_atoms`, `stylo_dom`, `
    and match no element yet. A selector's buckets in the rule hash come from its originating compound only
    (`find_bucket`): a pseudo-element's compound is matched against the element that stands for it, while rules
    are looked up by the originating element.
+120. **A media element's text track display parts** (`servo/selector_parser.rs`; WebVTT §7):
+   `::-webkit-media-text-track-container`, `::-webkit-media-text-track-display`, `::-webkit-media-text-track-region`
+   and `::-webkit-media-text-track-region-container` are implemented, element-backed pseudo-elements with a lazy
+   cascade, matched by the elements of a video's internal tree that hold its captions (the container over the
+   video, each cue's box, a region and the box of its cues). `:past` and `:future` match the WebVTT node objects
+   by the playback position.
+121. **The style sheets of a WebVTT file** (`dom.rs` `TElement::vtt_embedded_cascade_data`, `rule_collector.rs`
+   `collect_vtt_embedded_rules`, `selector_map.rs` `get_matching_rules_in_full`, `sharing/mod.rs`; WebVTT §6.1 STYLE
+   blocks, §7.4): an element of a cue's display gives the cascade data of its file's sheets. Their rules are taken
+   from every bucket and matched in full with the selector crate's hypothetical originating element (selectors
+   patch 4), right after the document's author rules, at the style attribute's place among them. Elements of
+   different files' cues do not share styles.
 
 To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 still lacks, and run `cargo test -p snowlark-style`.
