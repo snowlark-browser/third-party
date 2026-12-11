@@ -239,12 +239,13 @@ impl IntermediateComputedKeyframe {
             KeyframesStepValue::Declarations { ref block } => block,
         };
 
-        // Filter out !important, non-animatable properties, and the
-        // 'display' property (which is only animatable from SMIL).
+        // Filter out !important and non-animatable properties. (Snowlark patch: `display` is kept
+        // when display animations are enabled, CSS Display 4 §2.9.)
         let guard = block.read_with(&guard);
         for declaration in guard.normal_declaration_iter() {
             if let PropertyDeclarationId::Longhand(id) = declaration.id() {
-                if id == LonghandId::Display {
+                if id == LonghandId::Display && !crate::pref!("layout.css.display-animations.enabled")
+                {
                     continue;
                 }
 
@@ -641,6 +642,12 @@ pub struct Animation {
     /// (Snowlark patch 96: what [`Self::properties_changed`] gives while `effect_replaced`)
     no_properties: PropertyDeclarationIdSet,
 
+    /// Snowlark patch 124: script canceled this animation's `CSSAnimation` object (Web Animations 1
+    /// §4.5.17), which keeps it (CSS Animations 2 §4.2): it is held (`Paused`) applying nothing and
+    /// animating no property, keeps its place among its element's animations, and takes up changes
+    /// to its `animation-*` values without starting again, until script plays or seeks the object.
+    pub script_canceled: bool,
+
     /// Snowlark patch 118: the animation's `animation-timeline` (CSS Animations 2 §3,
     /// Scroll-driven Animations 1 §4). One that is not `auto` runs on a progress-based timeline
     /// that the page drives: it is held (`Paused`) where the page puts it, with no current time
@@ -665,6 +672,12 @@ pub struct Animation {
 }
 
 impl Animation {
+    /// Snowlark patch 122: whether the animation's keyframes set `display`.
+    pub fn animates_display(&self) -> bool {
+        self.properties_changed
+            .contains(PropertyDeclarationId::Longhand(LonghandId::Display))
+    }
+
     /// Whether or not this animation is cancelled by changes from a new style.
     fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
         let new_ui = new_style.get_ui();
@@ -708,7 +721,7 @@ impl Animation {
     /// The properties that change in this animation (Snowlark patch 41): none once script replaced
     /// its effect (patch 96).
     pub fn properties_changed(&self) -> &PropertyDeclarationIdSet {
-        if self.effect_replaced {
+        if self.effect_replaced || self.script_canceled {
             return &self.no_properties;
         }
         &self.properties_changed
@@ -898,11 +911,20 @@ impl Animation {
         let old_state = self.state.clone();
         let old_iteration_state = self.iteration_state.clone();
         let effect_replaced = self.effect_replaced;
+        let script_canceled = self.script_canceled;
 
         *self = other.clone();
         self.current_direction = old_direction;
         // (Snowlark patch 96: a replaced effect stays replaced)
         self.effect_replaced = effect_replaced;
+        // (Snowlark patch 124: one script canceled takes up its new timing and stays held)
+        if script_canceled {
+            self.script_canceled = true;
+            self.started_at = old_started_at;
+            self.iteration_state = old_iteration_state;
+            self.state = old_state;
+            return;
+        }
 
         if self.delay != old_delay {
             // `started_at` incorporates the delay, so changing the delay necessarily changes `started_at`.
@@ -1006,7 +1028,7 @@ impl Animation {
     /// the given time value.
     fn get_property_declaration_at_time(&self, now: f64, map: &mut AnimationValueMap) {
         // (Snowlark patch 96: an animation whose effect script replaced applies no keyframes)
-        if self.computed_steps.is_empty() || self.effect_replaced {
+        if self.computed_steps.is_empty() || self.effect_replaced || self.script_canceled {
             // Nothing to do.
             return;
         }
@@ -1488,8 +1510,29 @@ impl ElementAnimationSet {
     ) where
         E: TElement,
     {
+        // (Snowlark patch 122: a name listed fewer times than it has live animations cancels the
+        // later ones)
+        let mut seen: Vec<(Atom, usize)> = Vec::new();
         for animation in self.animations.iter_mut() {
-            if animation.is_cancelled_in_new_style(new_style) {
+            if animation.state == AnimationState::Canceled {
+                continue;
+            }
+            let occurrence = match seen.iter_mut().find(|(n, _)| *n == animation.name) {
+                Some((_, k)) => {
+                    *k += 1;
+                    *k - 1
+                },
+                None => {
+                    seen.push((animation.name.clone(), 1));
+                    0
+                },
+            };
+            let listed = new_style
+                .get_ui()
+                .animation_name_iter()
+                .filter(|n| n.as_atom() == Some(&animation.name))
+                .count();
+            if animation.is_cancelled_in_new_style(new_style) || occurrence >= listed {
                 animation.state = AnimationState::Canceled;
             }
         }
@@ -1514,7 +1557,11 @@ impl ElementAnimationSet {
         };
 
         // If the style of this element is display:none, then cancel all active transitions.
-        if after_change_style.get_box().get_display().is_none() {
+        // (Snowlark patch: unless `display` itself transitions to `none`, CSS Transitions 2 §3
+        // `transition-behavior: allow-discrete`: the element keeps its box, and its other
+        // transitions run, until that transition ends.)
+        let display_none = after_change_style.get_box().get_display().is_none();
+        if display_none && !might_need_transitions_update {
             self.cancel_active_transitions();
             return;
         }
@@ -1522,6 +1569,7 @@ impl ElementAnimationSet {
         if !might_need_transitions_update {
             return;
         }
+        let first_new = self.transitions.len();
 
         // We convert old values into `before-change-style` here.
         if self.has_active_transition() || self.has_active_animation() {
@@ -1559,6 +1607,22 @@ impl ElementAnimationSet {
             transition.state = AnimationState::Canceled;
             self.dirty = true;
         }
+
+        // (Snowlark patch: an element that becomes `display: none` without a running transition
+        // of `display` itself starts none and cancels the others.)
+        if display_none && !self.has_running_display_transition() {
+            self.transitions.truncate(first_new);
+            self.cancel_active_transitions();
+        }
+    }
+
+    /// Whether a transition of `display` is pending or running.
+    fn has_running_display_transition(&self) -> bool {
+        self.transitions.iter().any(|t| {
+            matches!(t.state, AnimationState::Pending | AnimationState::Running)
+                && t.property_animation.property_id()
+                    == PropertyDeclarationId::Longhand(LonghandId::Display)
+        })
     }
 
     fn start_transition_if_applicable(
@@ -2197,6 +2261,7 @@ pub fn maybe_start_animations<E>(
             is_new: true,
             effect_replaced: false,
             no_properties: Default::default(),
+            script_canceled: false,
             timeline,
             progress_timing: None,
             range: (
@@ -2219,12 +2284,25 @@ pub fn maybe_start_animations<E>(
         animation_state.dirty = true;
 
         // If the animation was already present in the list for the node, just update its state.
+        // (Snowlark patch 122: a name listed more than once runs an animation for each
+        // occurrence, CSS Animations 1 §3: the n-th occurrence updates the n-th live animation of
+        // that name.)
+        let occurrence = style
+            .animation_name_iter()
+            .take(i)
+            .filter(|n| n.as_atom() == Some(name))
+            .count();
+        let mut seen = 0;
         for existing_animation in animation_state.animations.iter_mut() {
             if existing_animation.state == AnimationState::Canceled {
                 continue;
             }
 
             if new_animation.name == existing_animation.name {
+                seen += 1;
+                if seen <= occurrence {
+                    continue;
+                }
                 // (Snowlark patch 118: one that stays progress-driven takes up its new style and
                 // keeps where the page put it; one that changes between a time-based and a
                 // progress-based timeline starts again on its new one)
@@ -2254,8 +2332,15 @@ pub fn maybe_start_animations<E>(
                         a.play_paused = new_animation.play_paused;
                     } else {
                         let effect_replaced = existing_animation.effect_replaced;
+                        let script_canceled = existing_animation.script_canceled;
+                        let held = existing_animation.state.clone();
                         *existing_animation = new_animation;
                         existing_animation.effect_replaced = effect_replaced;
+                        // (Snowlark patch 124: one script canceled stays held)
+                        if script_canceled {
+                            existing_animation.script_canceled = true;
+                            existing_animation.state = held;
+                        }
                     }
                     continue 'names;
                 }

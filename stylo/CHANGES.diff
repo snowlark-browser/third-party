@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..ffa56e92
+index 00000000..365873d5
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,766 @@
+@@ -0,0 +1,792 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1146,7 +1146,33 @@ index 00000000..ffa56e92
 +   from every bucket and matched in full with the selector crate's hypothetical originating element (selectors
 +   patch 4), right after the document's author rules, at the style attribute's place among them. Elements of
 +   different files' cues do not share styles.
++122. **Animating `display` and `content-visibility` in the servo build** (CSS Display 4 §2.9, CSS Contain 3 §4.5,
++   CSS Transitions 2 §3; `servo/animation.rs`, `properties/longhands.toml`, `properties/mod.rs`,
++   `properties/helpers/animated_properties.mako.rs`): with `layout.css.display-animations.enabled` a CSS animation's
++   keyframes keep their `display` declarations. An element whose after-change style is `display: none` keeps its
++   transitions when one of `display` itself (`transition-behavior: allow-discrete`) is pending or running; without
++   one, the transitions this style change started are dropped and the others canceled, as before.
++   `content-visibility` uses gecko's interpolation (a `hidden` end gives way to the other while 0 < p < 1) and is
++   discretely animatable as `display` is. An element whose style without animations is `display: none` cancels
++   its CSS animations (`matching.rs`), unless one animates `display` and its previous style was displayed. A name
++   listed more than once in `animation-name` runs an animation per occurrence (the n-th occurrence updates the
++   n-th live animation of the name; fewer occurrences cancel the later ones).
 +
++123. **Animations and transitions of `::marker` in the servo build** (CSS Lists 3 §3, CSS Animations 1 §3, CSS
++   Transitions 1 §3; `matching.rs` `process_animations_for_marker`, `dom.rs` `TElement::may_style_markers`,
++   `marker_style`, `set_marker_style`): `::marker` is a lazy pseudo-element, not cascaded with its element. When the
++   embedder says a rule other than the user agent's may style it, a rendered list item's restyle resolves its marker
++   style, processes its animations and transitions under the marker's own `AnimationSetKey` (its previous marker
++   style, which the embedder keeps, is the before-change style), cascades it again with their rule nodes and hands
++   the result to the embedder while the marker animates or its style specifies animations or transitions (the
++   embedder resolves any other marker style when it needs it, so an `attr()` in it stays current). Anything else cancels its marker's animations. `pseudo_animation_declarations` takes
++   the previous style from its caller and cascades a lazy pseudo-element's starting style as the stylist does.
++124. **A CSS animation script canceled stays, idle** (CSS Animations 2 §4.2, Web Animations 1 §4.5.17;
++   `servo/animation.rs` `Animation::script_canceled`): set by the embedder when script cancels the animation's
++   `CSSAnimation` object, instead of canceling it. It is held (`Paused`), applies no keyframes and animates no
++   property, keeps its place among the element's animations, and an update from a new style takes up its new
++   `animation-*` values without changing its state, so script can seek or play the object again (the embedder
++   clears the flag then). A change of `animation-name` that drops it, or `display: none`, cancels it as before.
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
 diff --git a/color/mix.rs b/color/mix.rs
@@ -1656,10 +1682,10 @@ index 69dc37b6..abbe3220 100644
 +    }
 +}
 diff --git a/dom.rs b/dom.rs
-index bf28e55c..fab9e61f 100644
+index bf28e55c..95b64b22 100644
 --- a/dom.rs
 +++ b/dom.rs
-@@ -530,6 +530,41 @@ pub trait TElement:
+@@ -530,6 +530,61 @@ pub trait TElement:
          context: &SharedStyleContext,
      ) -> Option<Arc<Locked<PropertyDeclarationBlock>>>;
  
@@ -1698,10 +1724,30 @@ index bf28e55c..fab9e61f 100644
 +        None
 +    }
 +
++    /// Snowlark patch 123: whether a rule other than the user agent's may style `::marker`, so a
++    /// list item's restyle resolves its (lazy) `::marker` style to process its animations and
++    /// transitions. When there is none, the embedder forgets the marker styles it kept and
++    /// cancels the animations of markers.
++    #[cfg(feature = "servo")]
++    fn may_style_markers(&self) -> bool {
++        false
++    }
++
++    /// Snowlark patch 123: this element's `::marker` style as its last restyle left it (its
++    /// animations and transitions applied); `None` when that restyle did not resolve it.
++    #[cfg(feature = "servo")]
++    fn marker_style(&self) -> Option<Arc<ComputedValues>> {
++        None
++    }
++
++    /// Snowlark patch 123: stores (or with `None` forgets) this element's `::marker` style.
++    #[cfg(feature = "servo")]
++    fn set_marker_style(&self, _style: Option<Arc<ComputedValues>>) {}
++
      /// Get this element's state, for non-tree-structural pseudos.
      fn state(&self) -> ElementState;
  
-@@ -698,6 +733,18 @@ pub trait TElement:
+@@ -698,6 +753,18 @@ pub trait TElement:
          None
      }
  
@@ -1720,7 +1766,7 @@ index bf28e55c..fab9e61f 100644
      /// Atomically stores the number of children of this node that we will
      /// need to process during bottom-up traversal.
      fn store_children_to_process(&self, n: isize);
-@@ -806,6 +853,16 @@ pub trait TElement:
+@@ -806,6 +873,16 @@ pub trait TElement:
          cur
      }
  
@@ -1737,7 +1783,7 @@ index bf28e55c..fab9e61f 100644
      /// Executes the callback for each applicable style rule data which isn't
      /// the main document's data (which stores UA / author rules).
      ///
-@@ -927,6 +984,14 @@ pub trait TElement:
+@@ -927,6 +1004,14 @@ pub trait TElement:
          V: Push<ApplicableDeclarationBlock<'a>>,
          Self: 'a;
  
@@ -1997,10 +2043,21 @@ index be39c844..64fe69bf 100644
          };
  
 diff --git a/matching.rs b/matching.rs
-index a6335e94..a4ea28e8 100644
+index a6335e94..f956fae1 100644
 --- a/matching.rs
 +++ b/matching.rs
-@@ -539,6 +539,20 @@ trait PrivateMatchMethods: TElement {
+@@ -300,7 +300,9 @@ trait PrivateMatchMethods: TElement {
+         }
+ 
+         // If we are becoming display: none, we may need to stop animations.
+-        if old_display != Display::None && new_display == Display::None {
++        // (Snowlark patch 122: and while display: none, since an animation is canceled only once
++        // the previous style is display: none too.)
++        if new_display == Display::None {
+             return has_animations;
+         }
+ 
+@@ -539,6 +541,20 @@ trait PrivateMatchMethods: TElement {
          }
      }
  
@@ -2021,7 +2078,7 @@ index a6335e94..a4ea28e8 100644
      #[cfg(feature = "servo")]
      fn process_animations(
          &self,
-@@ -547,37 +561,55 @@ trait PrivateMatchMethods: TElement {
+@@ -547,37 +563,55 @@ trait PrivateMatchMethods: TElement {
          new_resolved_styles: &mut ResolvedElementStyles,
          _important_rules_changed: bool,
      ) {
@@ -2088,7 +2145,132 @@ index a6335e94..a4ea28e8 100644
                  &mut rule_node,
              );
  
-@@ -622,9 +654,14 @@ trait PrivateMatchMethods: TElement {
+@@ -611,6 +645,124 @@ trait PrivateMatchMethods: TElement {
+             new_resolved_styles,
+             PseudoElement::After,
+         );
++        self.process_animations_for_marker(context, old_styles, new_resolved_styles);
++    }
++
++    /// Snowlark patch 123: the transitions and animations of `::marker`, which is not cascaded with
++    /// its element (it is a lazy pseudo-element) and so has no style in `ElementStyles`. A list
++    /// item that is rendered, when a rule other than the user agent's may style `::marker`,
++    /// resolves its marker style here, processes its animations under its own key, and keeps the
++    /// result for layout and for its next restyle (the before-change style). Anything else has no
++    /// marker box (CSS Lists 3 §3): its marker's animations are canceled (CSS Animations 1 §3,
++    /// CSS Transitions 1 §3).
++    #[cfg(feature = "servo")]
++    fn process_animations_for_marker(
++        &self,
++        context: &mut StyleContext<Self>,
++        old_styles: &ElementStyles,
++        new_resolved_styles: &ResolvedElementStyles,
++    ) {
++        use crate::animation::AnimationSetKey;
++
++        // (without such a rule the embedder keeps no marker styles and cancels what animations
++        // markers had)
++        if !self.may_style_markers() {
++            return;
++        }
++        let pseudo_element = PseudoElement::Marker;
++        let previous = self.marker_style();
++        let had_previous = previous.is_some();
++        let primary = new_resolved_styles.primary_style();
++        let display = primary.get_box().get_display();
++        if display.is_none() || !display.is_list_item() {
++            if previous.is_some() {
++                self.set_marker_style(None);
++            }
++            if self.has_css_animations(context.shared, Some(pseudo_element.clone()))
++                || self.has_css_transitions(context.shared, Some(pseudo_element.clone()))
++            {
++                let key = AnimationSetKey::new_for_pseudo(self.as_node().opaque(), pseudo_element);
++                context
++                    .shared
++                    .animations
++                    .cancel_all_animations_for_key(&key);
++            }
++            return;
++        }
++        let Some(style) = context.shared.stylist.lazily_compute_pseudo_element_style(
++            &context.shared.guards,
++            *self,
++            &pseudo_element,
++            RuleInclusion::All,
++            primary,
++            /* is_probe = */ false,
++            None,
++        ) else {
++            self.set_marker_style(None);
++            return;
++        };
++        // (a marker style kept from a restyle while the element was not rendered is not a
++        // before-change style)
++        let old_style = match old_styles.primary.as_deref() {
++            Some(old) if !old.get_box().get_display().is_none() => previous,
++            _ => None,
++        };
++        let declarations = self.pseudo_animation_declarations(
++            context,
++            old_style,
++            new_resolved_styles,
++            &pseudo_element,
++            &style,
++        );
++        let style = match declarations {
++            Some(declarations) => {
++                let mut rule_node = style.rules().clone();
++                Self::replace_single_rule_node(
++                    &context.shared,
++                    CascadeLevel::new(CascadeOrigin::Transitions),
++                    LayerOrder::root(),
++                    declarations.transitions.as_ref().map(|a| a.borrow_arc()),
++                    &mut rule_node,
++                );
++                Self::replace_single_rule_node(
++                    &context.shared,
++                    CascadeLevel::new(CascadeOrigin::Animations),
++                    LayerOrder::root(),
++                    declarations.animations.as_ref().map(|a| a.borrow_arc()),
++                    &mut rule_node,
++                );
++                if rule_node == *style.rules() {
++                    style
++                } else {
++                    let inputs = CascadeInputs {
++                        rules: Some(rule_node),
++                        visited_rules: style.visited_rules().cloned(),
++                        flags: style.flags.for_cascade_inputs(),
++                        included_cascade_flags: RuleCascadeFlags::empty(),
++                    };
++                    // (cascaded as the lazy style was)
++                    context.shared.stylist.compute_pseudo_element_style_with_inputs(
++                        inputs,
++                        &pseudo_element,
++                        &context.shared.guards,
++                        Some(primary),
++                        Some(*self),
++                    )
++                }
++            },
++            None => style,
++        };
++        // (kept only while it animates or may transition: otherwise the embedder resolves it
++        // when it needs it, so that what it depends on without restyling the element, such as an
++        // `attr()` of it, is current)
++        let ui = style.get_ui();
++        let keep = ui.specifies_animations()
++            || ui.specifies_transitions()
++            || self.has_css_animations(context.shared, Some(pseudo_element.clone()))
++            || self.has_css_transitions(context.shared, Some(pseudo_element));
++        if keep || had_previous {
++            self.set_marker_style(keep.then_some(style));
++        }
+     }
+ 
+     #[cfg(feature = "servo")]
+@@ -622,9 +774,14 @@ trait PrivateMatchMethods: TElement {
          pseudo_element: PseudoElement,
      ) {
          use crate::animation::AnimationSetKey;
@@ -2104,7 +2286,7 @@ index a6335e94..a4ea28e8 100644
          let style = match new_resolved_styles.pseudos.get(&pseudo_element) {
              Some(style) => Arc::clone(style),
              None => {
-@@ -635,23 +672,24 @@ trait PrivateMatchMethods: TElement {
+@@ -635,23 +792,28 @@ trait PrivateMatchMethods: TElement {
                  return;
              },
          };
@@ -2132,9 +2314,13 @@ index a6335e94..a4ea28e8 100644
 +                .cancel_all_animations_for_key(&key);
 +            crate::properties::AnimationDeclarations::default()
 +        } else {
++            let old_style = match old_styles.primary.as_deref() {
++                Some(primary) if !is_none(primary) => old_styles.pseudos.get(&pseudo_element).cloned(),
++                _ => None,
++            };
 +            match self.pseudo_animation_declarations(
 +                context,
-+                old_styles,
++                old_style,
 +                new_resolved_styles,
 +                &pseudo_element,
 +                &style,
@@ -2146,17 +2332,18 @@ index a6335e94..a4ea28e8 100644
  
          let mut rule_node = style.rules().clone();
          Self::replace_single_rule_node(
-@@ -696,6 +734,86 @@ trait PrivateMatchMethods: TElement {
+@@ -696,6 +858,91 @@ trait PrivateMatchMethods: TElement {
              .set(&pseudo_element, new_style.0);
      }
  
 +    /// The transitions and animations of a pseudo-element of a displayed element, updated for its
-+    /// new style; `None` when it has none.
++    /// new style `style` from its previous style `old_style` (`None` when it had none or its
++    /// element was not rendered); `None` when it has none.
 +    #[cfg(feature = "servo")]
 +    fn pseudo_animation_declarations(
 +        &self,
 +        context: &mut StyleContext<Self>,
-+        old_styles: &ElementStyles,
++        old_style: Option<Arc<ComputedValues>>,
 +        new_resolved_styles: &ResolvedElementStyles,
 +        pseudo_element: &PseudoElement,
 +        style: &Arc<ComputedValues>,
@@ -2165,13 +2352,8 @@ index a6335e94..a4ea28e8 100644
 +        use crate::dom::TDocument;
 +
 +        let key = AnimationSetKey::new_for_pseudo(self.as_node().opaque(), pseudo_element.clone());
-+        let is_none = |s: &ComputedValues| s.get_box().get_display().is_none();
 +        let pseudo_element = pseudo_element.clone();
 +        let style = Arc::clone(style);
-+        let old_style = match old_styles.primary.as_deref() {
-+            Some(primary) if !is_none(primary) => old_styles.pseudos.get(&pseudo_element).cloned(),
-+            _ => None,
-+        };
 +        // Snowlark patch 117: the pseudo-element's starting style, cascaded as its style is.
 +        let starting_style = if Self::needs_starting_style(old_style.as_deref(), &style)
 +            && crate::rule_tree::RuleTree::has_starting_style(style.rules())
@@ -2182,7 +2364,7 @@ index a6335e94..a4ea28e8 100644
 +                flags: style.flags.for_cascade_inputs(),
 +                included_cascade_flags: RuleCascadeFlags::STARTING_STYLE,
 +            };
-+            Some(
++            Some(if pseudo_element.is_eager() {
 +                StyleResolverForElement::new(
 +                    *self,
 +                    context,
@@ -2194,8 +2376,17 @@ index a6335e94..a4ea28e8 100644
 +                    &pseudo_element,
 +                    &new_resolved_styles.primary,
 +                )
-+                .0,
-+            )
++                .0
++            } else {
++                // (a lazy pseudo-element, cascaded as its style was)
++                context.shared.stylist.compute_pseudo_element_style_with_inputs(
++                    inputs,
++                    &pseudo_element,
++                    &context.shared.guards,
++                    Some(new_resolved_styles.primary_style()),
++                    Some(*self),
++                )
++            })
 +            .filter(|s| !s.get_box().get_display().is_none())
 +        } else {
 +            None
@@ -2233,7 +2424,7 @@ index a6335e94..a4ea28e8 100644
      #[cfg(feature = "servo")]
      fn process_animations_for_style(
          &self,
-@@ -703,6 +821,7 @@ trait PrivateMatchMethods: TElement {
+@@ -703,6 +950,7 @@ trait PrivateMatchMethods: TElement {
          old_values: &Option<Arc<ComputedValues>>,
          new_values: &Arc<ComputedValues>,
          pseudo_element: Option<PseudoElement>,
@@ -2241,7 +2432,7 @@ index a6335e94..a4ea28e8 100644
      ) -> bool {
          use crate::animation::{AnimationSetKey, AnimationState};
  
-@@ -715,9 +834,12 @@ trait PrivateMatchMethods: TElement {
+@@ -715,9 +963,12 @@ trait PrivateMatchMethods: TElement {
              pseudo_element,
          );
  
@@ -2255,10 +2446,16 @@ index a6335e94..a4ea28e8 100644
              new_values,
              pseudo_element,
          );
-@@ -747,10 +869,20 @@ trait PrivateMatchMethods: TElement {
+@@ -747,20 +998,65 @@ trait PrivateMatchMethods: TElement {
                  PseudoElementResolution::IfApplicable,
              );
  
+-            animation_set.update_animations_for_new_style::<Self>(
+-                *self,
+-                &shared_context,
+-                &new_values,
+-                &mut resolver,
+-            );
 +            // Snowlark patch 104: the keyframes are computed from the style without the element's
 +            // animations: an element restyled while animating (a rule change re-reading its
 +            // `@keyframes`, a change of its animation's timing) has their values in `new_values`, and
@@ -2269,15 +2466,40 @@ index a6335e94..a4ea28e8 100644
 +            } else {
 +                None
 +            };
-             animation_set.update_animations_for_new_style::<Self>(
-                 *self,
-                 &shared_context,
--                &new_values,
-+                base_values.as_ref().unwrap_or(new_values),
-                 &mut resolver,
-             );
++            let base_values = base_values.as_ref().unwrap_or(new_values);
++            // Snowlark patch 122: an element whose style without animations is `display: none` is
++            // not being rendered: its CSS animations are canceled and none start (CSS Animations 1
++            // §3). An animation of `display` that kept its previous style displayed keeps running,
++            // and `display: none` that an animation itself gives cancels nothing (CSS Display 4
++            // §2.9).
++            let is_none = |s: &ComputedValues| s.get_box().get_display().is_none();
++            let animates_display = animation_set
++                .animations
++                .iter()
++                .any(|a| a.state != AnimationState::Canceled && a.animates_display());
++            if is_none(base_values)
++                && (!animates_display || old_values.as_deref().map_or(true, is_none))
++            {
++                if animation_set
++                    .animations
++                    .iter()
++                    .any(|a| a.state != AnimationState::Canceled)
++                {
++                    animation_set.dirty = true;
++                }
++                for animation in animation_set.animations.iter_mut() {
++                    animation.state = AnimationState::Canceled;
++                }
++            } else {
++                animation_set.update_animations_for_new_style::<Self>(
++                    *self,
++                    &shared_context,
++                    base_values,
++                    &mut resolver,
++                );
++            }
          }
-@@ -758,9 +890,18 @@ trait PrivateMatchMethods: TElement {
+ 
          animation_set.update_transitions_for_new_style(
              might_need_transitions_update,
              &shared_context,
@@ -2756,9 +2978,24 @@ index aa2a7d38..4ea6d03b 100644
                              context.builder.reset_${property.ident}();
                          % endif
 diff --git a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
-index 58cc9111..b0c72402 100644
+index 58cc9111..3b4de93d 100644
 --- a/properties/helpers/animated_properties.mako.rs
 +++ b/properties/helpers/animated_properties.mako.rs
+@@ -14,13 +14,13 @@ use crate::properties::{
+     longhands::{
+         self, display::computed_value::T as Display,
+         visibility::computed_value::T as Visibility,
++        content_visibility::computed_value::T as ContentVisibility,
+     },
+     CSSWideKeyword, LonghandId,
+     PropertyDeclaration, PropertyDeclarationId,
+ };
+ #[cfg(feature = "gecko")] use crate::properties::{
+     gecko,
+-    longhands::content_visibility::computed_value::T as ContentVisibility,
+     NonCustomPropertyId,
+ };
+ use std::ptr;
 @@ -477,6 +477,86 @@ impl AnimationValue {
          })
      }
@@ -2846,8 +3083,33 @@ index 58cc9111..b0c72402 100644
      /// Update `style` with the value of this `AnimationValue`.
      ///
      /// SERVO ONLY: This doesn't properly handle things like updating 'em' units
+@@ -689,7 +769,7 @@ impl ToAnimatedZero for Display {
+ }
+ 
+ /// <https://drafts.csswg.org/css-contain-3/#content-visibility-animation>
+-#[cfg(feature = "gecko")]
++// (Snowlark patch: built for servo too.)
+ impl Animate for ContentVisibility {
+     #[inline]
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+@@ -711,7 +791,6 @@ impl Animate for ContentVisibility {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
+ impl ComputeSquaredDistance for ContentVisibility {
+     #[inline]
+     fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
+@@ -719,7 +798,6 @@ impl ComputeSquaredDistance for ContentVisibility {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
+ impl ToAnimatedZero for ContentVisibility {
+     #[inline]
+     fn to_animated_zero(&self) -> Result<Self, ()> {
 diff --git a/properties/longhands.toml b/properties/longhands.toml
-index 1a78e05f..6dfe6a42 100644
+index 1a78e05f..4171be47 100644
 --- a/properties/longhands.toml
 +++ b/properties/longhands.toml
 @@ -129,7 +129,6 @@ affects = "layout"
@@ -3075,9 +3337,9 @@ index 1a78e05f..6dfe6a42 100644
  initial = "computed::ContentVisibility::Visible"
  struct = "box"
 -engine = "gecko"
-+# Snowlark patch: also the servo build (behind the preference below), SNOWLARK-PATCHES.md 16, and
-+# animated discretely there (gecko's interpolation of its `visible` end is not built for servo).
-+animation_type = "discrete"
++# Snowlark patch: also the servo build (behind the preference below), SNOWLARK-PATCHES.md 16. Its
++# interpolation (CSS Contain 3 §4.5: the non-`hidden` end holds while 0 < p < 1) is built for servo
++# too, and it is discretely animatable as `display` is (`LonghandId::is_discrete_animatable`).
  spec = "https://drafts.csswg.org/css-contain/#content-visibility"
  affects = "layout"
  
@@ -4043,7 +4305,7 @@ index 1a78e05f..6dfe6a42 100644
  spec = "https://drafts.csswg.org/scroll-animations-1/#timeline-scope"
  affects = ""
 diff --git a/properties/mod.rs b/properties/mod.rs
-index 9bb53f65..e2b310dd 100644
+index 9bb53f65..b0451329 100644
 --- a/properties/mod.rs
 +++ b/properties/mod.rs
 @@ -49,6 +49,60 @@ use style_traits::{
@@ -4107,7 +4369,19 @@ index 9bb53f65..e2b310dd 100644
  bitflags! {
      /// A set of flags for properties.
      #[derive(Clone, Copy)]
-@@ -986,8 +1040,34 @@ impl PropertyDeclaration {
+@@ -669,7 +723,10 @@ impl LonghandId {
+     #[inline]
+     pub fn is_discrete_animatable(self) -> bool {
+         // `display` is discrete but has a custom Animate impl, so it's not in the set.
+-        LonghandIdSet::discrete_animatable().contains(self) || self == LonghandId::Display
++        // (Snowlark patch: `content-visibility` too, CSS Contain 3 §4.5.)
++        LonghandIdSet::discrete_animatable().contains(self)
++            || self == LonghandId::Display
++            || self == LonghandId::ContentVisibility
+     }
+ 
+     /// Converts from a LonghandId to an adequate NonCustomCSSPropertyId.
+@@ -986,8 +1043,34 @@ impl PropertyDeclaration {
                          input,
                          &start,
                          |declarations, input| {
@@ -5770,7 +6044,7 @@ index d5cb851d..df0b90e5 100644
                  // We need to match the combinator.
                  if *bucket_matches != BucketMatches::Unknown {
 diff --git a/servo/animation.rs b/servo/animation.rs
-index a5bf56c1..7a35e3eb 100644
+index a5bf56c1..869ad0d8 100644
 --- a/servo/animation.rs
 +++ b/servo/animation.rs
 @@ -29,6 +29,9 @@ use crate::style_resolver::StyleResolverForElement;
@@ -5857,7 +6131,24 @@ index a5bf56c1..7a35e3eb 100644
      }
  }
  
-@@ -599,6 +632,36 @@ pub struct Animation {
+@@ -206,12 +239,13 @@ impl IntermediateComputedKeyframe {
+             KeyframesStepValue::Declarations { ref block } => block,
+         };
+ 
+-        // Filter out !important, non-animatable properties, and the
+-        // 'display' property (which is only animatable from SMIL).
++        // Filter out !important and non-animatable properties. (Snowlark patch: `display` is kept
++        // when display animations are enabled, CSS Display 4 §2.9.)
+         let guard = block.read_with(&guard);
+         for declaration in guard.normal_declaration_iter() {
+             if let PropertyDeclarationId::Longhand(id) = declaration.id() {
+-                if id == LonghandId::Display {
++                if id == LonghandId::Display && !crate::pref!("layout.css.display-animations.enabled")
++                {
+                     continue;
+                 }
+ 
+@@ -599,9 +633,51 @@ pub struct Animation {
      /// Whether or not this animation is new and or has already been tracked
      /// by the script thread.
      pub is_new: bool,
@@ -5869,6 +6160,12 @@ index a5bf56c1..7a35e3eb 100644
 +
 +    /// (Snowlark patch 96: what [`Self::properties_changed`] gives while `effect_replaced`)
 +    no_properties: PropertyDeclarationIdSet,
++
++    /// Snowlark patch 124: script canceled this animation's `CSSAnimation` object (Web Animations 1
++    /// §4.5.17), which keeps it (CSS Animations 2 §4.2): it is held (`Paused`) applying nothing and
++    /// animating no property, keeps its place among its element's animations, and takes up changes
++    /// to its `animation-*` values without starting again, until script plays or seeks the object.
++    pub script_canceled: bool,
 +
 +    /// Snowlark patch 118: the animation's `animation-timeline` (CSS Animations 2 §3,
 +    /// Scroll-driven Animations 1 §4). One that is not `auto` runs on a progress-based timeline
@@ -5894,7 +6191,16 @@ index a5bf56c1..7a35e3eb 100644
  }
  
  impl Animation {
-@@ -613,7 +676,61 @@ impl Animation {
++    /// Snowlark patch 122: whether the animation's keyframes set `display`.
++    pub fn animates_display(&self) -> bool {
++        self.properties_changed
++            .contains(PropertyDeclarationId::Longhand(LonghandId::Display))
++    }
++
+     /// Whether or not this animation is cancelled by changes from a new style.
+     fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
+         let new_ui = new_style.get_ui();
+@@ -613,7 +689,61 @@ impl Animation {
              None => return true,
          };
  
@@ -5931,7 +6237,7 @@ index a5bf56c1..7a35e3eb 100644
 +    /// The properties that change in this animation (Snowlark patch 41): none once script replaced
 +    /// its effect (patch 96).
 +    pub fn properties_changed(&self) -> &PropertyDeclarationIdSet {
-+        if self.effect_replaced {
++        if self.effect_replaced || self.script_canceled {
 +            return &self.no_properties;
 +        }
 +        &self.properties_changed
@@ -5957,7 +6263,7 @@ index a5bf56c1..7a35e3eb 100644
      }
  
      /// Given the current time, advances this animation to the next iteration,
-@@ -629,7 +746,9 @@ impl Animation {
+@@ -629,7 +759,9 @@ impl Animation {
              return false;
          }
  
@@ -5968,7 +6274,7 @@ index a5bf56c1..7a35e3eb 100644
      }
  
      /// Attempts to advance this animation by `n` iterations, but stops when reaching
-@@ -675,9 +794,22 @@ impl Animation {
+@@ -675,9 +807,22 @@ impl Animation {
          n
      }
  
@@ -5992,7 +6298,7 @@ index a5bf56c1..7a35e3eb 100644
              KeyframesIterationState::Infinite(_) => f64::INFINITY,
          }
      }
-@@ -718,13 +850,30 @@ impl Animation {
+@@ -718,13 +863,30 @@ impl Animation {
          let progress = match self.state {
              AnimationState::Finished => return true,
              AnimationState::Paused(progress) => progress,
@@ -6024,20 +6330,29 @@ index a5bf56c1..7a35e3eb 100644
      /// Updates the appropiate state from other animation.
      ///
      /// This happens when an animation is re-submitted to layout, presumably
-@@ -748,9 +897,12 @@ impl Animation {
+@@ -748,9 +910,21 @@ impl Animation {
          let old_direction = self.current_direction;
          let old_state = self.state.clone();
          let old_iteration_state = self.iteration_state.clone();
 +        let effect_replaced = self.effect_replaced;
++        let script_canceled = self.script_canceled;
  
          *self = other.clone();
          self.current_direction = old_direction;
 +        // (Snowlark patch 96: a replaced effect stays replaced)
 +        self.effect_replaced = effect_replaced;
++        // (Snowlark patch 124: one script canceled takes up its new timing and stays held)
++        if script_canceled {
++            self.script_canceled = true;
++            self.started_at = old_started_at;
++            self.iteration_state = old_iteration_state;
++            self.state = old_state;
++            return;
++        }
  
          if self.delay != old_delay {
              // `started_at` incorporates the delay, so changing the delay necessarily changes `started_at`.
-@@ -759,7 +911,12 @@ impl Animation {
+@@ -759,7 +933,12 @@ impl Animation {
  
              match old_state {
                  Paused(old_progress) => {
@@ -6051,7 +6366,7 @@ index a5bf56c1..7a35e3eb 100644
                      progress -= self.iterate_by(progress);
                      self.state = Paused(progress);
                  },
-@@ -774,7 +931,7 @@ impl Animation {
+@@ -774,7 +953,7 @@ impl Animation {
                  },
                  Canceled | Pending | Running => {
                      // Re-advance iterations from a fresh iteration state.
@@ -6060,7 +6375,7 @@ index a5bf56c1..7a35e3eb 100644
                      match self.iteration_state {
                          KeyframesIterationState::Finite(ref mut current, _) => *current = 0.0,
                          _ => {},
-@@ -821,11 +978,18 @@ impl Animation {
+@@ -821,11 +1000,18 @@ impl Animation {
              // If we're pausing the animation, compute the progress value.
              match (&mut self.state, &old_state) {
                  (&mut Pending, &Paused(progress)) => {
@@ -6081,17 +6396,17 @@ index a5bf56c1..7a35e3eb 100644
                  },
                  _ => {},
              }
-@@ -841,7 +1005,8 @@ impl Animation {
+@@ -841,7 +1027,8 @@ impl Animation {
      /// Fill in an `AnimationValueMap` with values calculated from this animation at
      /// the given time value.
      fn get_property_declaration_at_time(&self, now: f64, map: &mut AnimationValueMap) {
 -        if self.computed_steps.is_empty() {
 +        // (Snowlark patch 96: an animation whose effect script replaced applies no keyframes)
-+        if self.computed_steps.is_empty() || self.effect_replaced {
++        if self.computed_steps.is_empty() || self.effect_replaced || self.script_canceled {
              // Nothing to do.
              return;
          }
-@@ -850,11 +1015,15 @@ impl Animation {
+@@ -850,11 +1037,15 @@ impl Animation {
          // >1.0 (after end or during multiple iterations).
          let progress = match self.state {
              AnimationState::Running | AnimationState::Pending | AnimationState::Finished => {
@@ -6108,7 +6423,7 @@ index a5bf56c1..7a35e3eb 100644
  
          if progress < 0.
              && self.fill_mode != AnimationFillMode::Backwards
-@@ -992,19 +1161,30 @@ impl Animation {
+@@ -992,19 +1183,30 @@ impl Animation {
              let percentage_between_keyframes =
                  (next_keyframe.start_percentage - previous_keyframe.start_percentage).abs();
              let duration_between_keyframes = percentage_between_keyframes * self.duration;
@@ -6148,7 +6463,7 @@ index a5bf56c1..7a35e3eb 100644
              };
  
              let value = animation.calculate_value(progress_between_keyframes);
-@@ -1036,6 +1216,10 @@ pub struct Transition {
+@@ -1036,6 +1238,10 @@ pub struct Transition {
      /// timeline when this transition was created plus any animation delay.
      pub start_time: f64,
  
@@ -6159,7 +6474,7 @@ index a5bf56c1..7a35e3eb 100644
      /// The delay used for this transition.
      pub delay: f64,
  
-@@ -1072,9 +1256,11 @@ impl Transition {
+@@ -1072,9 +1278,11 @@ impl Transition {
              to,
              timing_function: timing_function.clone(),
              duration,
@@ -6171,7 +6486,7 @@ index a5bf56c1..7a35e3eb 100644
              delay,
              property_animation,
              state: AnimationState::Pending,
-@@ -1152,6 +1338,8 @@ impl Transition {
+@@ -1152,6 +1360,8 @@ impl Transition {
              Ok(new_start) => self.property_animation.from = new_start,
              Err(..) => {},
          }
@@ -6180,7 +6495,7 @@ index a5bf56c1..7a35e3eb 100644
      }
  
      /// Whether or not this animation has ended at the provided time. This does
-@@ -1161,6 +1349,12 @@ impl Transition {
+@@ -1161,6 +1371,12 @@ impl Transition {
          time >= self.start_time + (self.property_animation.duration)
      }
  
@@ -6193,7 +6508,82 @@ index a5bf56c1..7a35e3eb 100644
      /// Update the given animation at a given point of progress.
      pub fn calculate_value(&self, time: f64) -> AnimationValue {
          let progress = if time < self.start_time {
-@@ -1759,6 +1953,18 @@ impl DocumentAnimationSet {
+@@ -1294,8 +1510,29 @@ impl ElementAnimationSet {
+     ) where
+         E: TElement,
+     {
++        // (Snowlark patch 122: a name listed fewer times than it has live animations cancels the
++        // later ones)
++        let mut seen: Vec<(Atom, usize)> = Vec::new();
+         for animation in self.animations.iter_mut() {
+-            if animation.is_cancelled_in_new_style(new_style) {
++            if animation.state == AnimationState::Canceled {
++                continue;
++            }
++            let occurrence = match seen.iter_mut().find(|(n, _)| *n == animation.name) {
++                Some((_, k)) => {
++                    *k += 1;
++                    *k - 1
++                },
++                None => {
++                    seen.push((animation.name.clone(), 1));
++                    0
++                },
++            };
++            let listed = new_style
++                .get_ui()
++                .animation_name_iter()
++                .filter(|n| n.as_atom() == Some(&animation.name))
++                .count();
++            if animation.is_cancelled_in_new_style(new_style) || occurrence >= listed {
+                 animation.state = AnimationState::Canceled;
+             }
+         }
+@@ -1320,7 +1557,11 @@ impl ElementAnimationSet {
+         };
+ 
+         // If the style of this element is display:none, then cancel all active transitions.
+-        if after_change_style.get_box().get_display().is_none() {
++        // (Snowlark patch: unless `display` itself transitions to `none`, CSS Transitions 2 §3
++        // `transition-behavior: allow-discrete`: the element keeps its box, and its other
++        // transitions run, until that transition ends.)
++        let display_none = after_change_style.get_box().get_display().is_none();
++        if display_none && !might_need_transitions_update {
+             self.cancel_active_transitions();
+             return;
+         }
+@@ -1328,6 +1569,7 @@ impl ElementAnimationSet {
+         if !might_need_transitions_update {
+             return;
+         }
++        let first_new = self.transitions.len();
+ 
+         // We convert old values into `before-change-style` here.
+         if self.has_active_transition() || self.has_active_animation() {
+@@ -1365,6 +1607,22 @@ impl ElementAnimationSet {
+             transition.state = AnimationState::Canceled;
+             self.dirty = true;
+         }
++
++        // (Snowlark patch: an element that becomes `display: none` without a running transition
++        // of `display` itself starts none and cancels the others.)
++        if display_none && !self.has_running_display_transition() {
++            self.transitions.truncate(first_new);
++            self.cancel_active_transitions();
++        }
++    }
++
++    /// Whether a transition of `display` is pending or running.
++    fn has_running_display_transition(&self) -> bool {
++        self.transitions.iter().any(|t| {
++            matches!(t.state, AnimationState::Pending | AnimationState::Running)
++                && t.property_animation.property_id()
++                    == PropertyDeclarationId::Longhand(LonghandId::Display)
++        })
+     }
+ 
+     fn start_transition_if_applicable(
+@@ -1759,6 +2017,18 @@ impl DocumentAnimationSet {
      }
  }
  
@@ -6212,7 +6602,7 @@ index a5bf56c1..7a35e3eb 100644
  /// Kick off any new transitions for this node and return all of the properties that are
  /// transitioning. This is at the end of calculating style for a single node.
  pub fn start_transitions_if_applicable(
-@@ -1778,6 +1984,42 @@ pub fn start_transitions_if_applicable(
+@@ -1778,6 +2048,42 @@ pub fn start_transitions_if_applicable(
      // Reversing the transition order here means that transitions defined later in the list
      // have preference, in accordance with the specification.
      //
@@ -6255,7 +6645,7 @@ index a5bf56c1..7a35e3eb 100644
      // TODO: It would be better to be able to do this without having to allocate an array.
      // We should restructure the code or make `transition_properties()` return a reversible
      // iterator in order to avoid the allocation.
-@@ -1795,6 +2037,19 @@ pub fn start_transitions_if_applicable(
+@@ -1795,6 +2101,19 @@ pub fn start_transitions_if_applicable(
          }
  
          properties_that_transition.insert(physical_property);
@@ -6275,7 +6665,7 @@ index a5bf56c1..7a35e3eb 100644
          animation_state.start_transition_if_applicable(
              context,
              &physical_property,
-@@ -1819,19 +2074,30 @@ pub fn maybe_start_animations<E>(
+@@ -1819,19 +2138,30 @@ pub fn maybe_start_animations<E>(
      E: TElement,
  {
      let style = new_style.get_ui();
@@ -6313,7 +6703,7 @@ index a5bf56c1..7a35e3eb 100644
              continue;
          };
  
-@@ -1855,6 +2121,13 @@ pub fn maybe_start_animations<E>(
+@@ -1855,6 +2185,13 @@ pub fn maybe_start_animations<E>(
              AnimationDirection::Normal | AnimationDirection::Alternate => {
                  AnimationDirection::Normal
              },
@@ -6327,7 +6717,7 @@ index a5bf56c1..7a35e3eb 100644
              AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
                  AnimationDirection::Reverse
              },
-@@ -1862,10 +2135,25 @@ pub fn maybe_start_animations<E>(
+@@ -1862,10 +2199,25 @@ pub fn maybe_start_animations<E>(
  
          let now = context.current_time_for_animations;
          let started_at = now + delay;
@@ -6357,12 +6747,13 @@ index a5bf56c1..7a35e3eb 100644
          };
  
          // Determine the set of animating properties. This is not equivalent to the set of changed properties
-@@ -1907,11 +2195,26 @@ pub fn maybe_start_animations<E>(
+@@ -1907,24 +2259,104 @@ pub fn maybe_start_animations<E>(
              current_direction: initial_direction,
              number_of_animating_properties,
              is_new: true,
 +            effect_replaced: false,
 +            no_properties: Default::default(),
++            script_canceled: false,
 +            timeline,
 +            progress_timing: None,
 +            range: (
@@ -6385,13 +6776,29 @@ index a5bf56c1..7a35e3eb 100644
  
          animation_state.dirty = true;
  
-@@ -1922,9 +2225,53 @@ pub fn maybe_start_animations<E>(
+         // If the animation was already present in the list for the node, just update its state.
++        // (Snowlark patch 122: a name listed more than once runs an animation for each
++        // occurrence, CSS Animations 1 §3: the n-th occurrence updates the n-th live animation of
++        // that name.)
++        let occurrence = style
++            .animation_name_iter()
++            .take(i)
++            .filter(|n| n.as_atom() == Some(name))
++            .count();
++        let mut seen = 0;
+         for existing_animation in animation_state.animations.iter_mut() {
+             if existing_animation.state == AnimationState::Canceled {
+                 continue;
              }
  
              if new_animation.name == existing_animation.name {
 -                existing_animation
 -                    .update_from_other(&new_animation, context.current_time_for_animations);
 -                return;
++                seen += 1;
++                if seen <= occurrence {
++                    continue;
++                }
 +                // (Snowlark patch 118: one that stays progress-driven takes up its new style and
 +                // keeps where the page put it; one that changes between a time-based and a
 +                // progress-based timeline starts again on its new one)
@@ -6421,8 +6828,15 @@ index a5bf56c1..7a35e3eb 100644
 +                        a.play_paused = new_animation.play_paused;
 +                    } else {
 +                        let effect_replaced = existing_animation.effect_replaced;
++                        let script_canceled = existing_animation.script_canceled;
++                        let held = existing_animation.state.clone();
 +                        *existing_animation = new_animation;
 +                        existing_animation.effect_replaced = effect_replaced;
++                        // (Snowlark patch 124: one script canceled stays held)
++                        if script_canceled {
++                            existing_animation.script_canceled = true;
++                            existing_animation.state = held;
++                        }
 +                    }
 +                    continue 'names;
 +                }
