@@ -12,7 +12,7 @@ CSS engine of Servo and Firefox, with changes for Snowlark.
 
 ## Contents
 
-- The complete source of the `stylo` crate as it is built into Snowlark (source revision cf6e9be2a49b), including the
+- The complete source of the `stylo` crate as it is built into Snowlark (source revision d4d6b9d880cb), including the
   files that are unchanged from the release.
 - `CHANGES.diff`: every change from the unmodified release to this source, as one diff.
 - `SNOWLARK-PATCHES.md`: the list of changes with the reason for each. In the source, each change
@@ -776,6 +776,15 @@ The other Stylo crates Snowlark uses (`selectors`, `stylo_atoms`, `stylo_dom`, `
    property, keeps its place among the element's animations, and an update from a new style takes up its new
    `animation-*` values without changing its state, so script can seek or play the object again (the embedder
    clears the flag then). A change of `animation-name` that drops it, or `display: none`, cancels it as before.
+125. **New CSS animations and transitions are play-pending until a rendering update shows them** (Web Animations
+   1 §4.5.10, CSS Animations 2 §4.2, CSS Transitions 2 §4; `servo/animation.rs` `Animation::play_pending`,
+   `Transition::play_pending`): set when a style change makes one, kept when a later style updates the animation,
+   cleared by the embedder after each rendering update. Its `CSSAnimation`/`CSSTransition` object shows it pending
+   (no start time, a pending ready promise) until then. Nothing in stylo reads it.
+126. **Transition generations** (CSS Transitions 2 §4.1; `servo/animation.rs` `Transition::generation`): 0 when a
+   transition is made; the embedder numbers the transitions of each restyle after it, the same number for every
+   transition one style change event made, so that their objects sort by when they were generated, then by
+   property name. Nothing in stylo reads it.
 To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 still lacks, and run `cargo test -p snowlark-style`.
 

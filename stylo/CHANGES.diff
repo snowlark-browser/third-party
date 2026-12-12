@@ -379,10 +379,10 @@ index 00000000..d0a1fa14
 +  defined by the Mozilla Public License, v. 2.0.
 diff --git a/SNOWLARK-PATCHES.md b/SNOWLARK-PATCHES.md
 new file mode 100644
-index 00000000..365873d5
+index 00000000..08808d8f
 --- /dev/null
 +++ b/SNOWLARK-PATCHES.md
-@@ -0,0 +1,792 @@
+@@ -0,0 +1,801 @@
 +# stylo 0.24.0, patched for Snowlark
 +
 +This is stylo 0.24.0 from crates.io (the commit "stylo 0.24.0 from crates.io, unmodified" is the release),
@@ -1173,6 +1173,15 @@ index 00000000..365873d5
 +   property, keeps its place among the element's animations, and an update from a new style takes up its new
 +   `animation-*` values without changing its state, so script can seek or play the object again (the embedder
 +   clears the flag then). A change of `animation-name` that drops it, or `display: none`, cancels it as before.
++125. **New CSS animations and transitions are play-pending until a rendering update shows them** (Web Animations
++   1 §4.5.10, CSS Animations 2 §4.2, CSS Transitions 2 §4; `servo/animation.rs` `Animation::play_pending`,
++   `Transition::play_pending`): set when a style change makes one, kept when a later style updates the animation,
++   cleared by the embedder after each rendering update. Its `CSSAnimation`/`CSSTransition` object shows it pending
++   (no start time, a pending ready promise) until then. Nothing in stylo reads it.
++126. **Transition generations** (CSS Transitions 2 §4.1; `servo/animation.rs` `Transition::generation`): 0 when a
++   transition is made; the embedder numbers the transitions of each restyle after it, the same number for every
++   transition one style change event made, so that their objects sort by when they were generated, then by
++   property name. Nothing in stylo reads it.
 +To move to a newer stylo: replace this directory with the new release, re-apply the changes that upstream
 +still lacks, and run `cargo test -p snowlark-style`.
 diff --git a/color/mix.rs b/color/mix.rs
@@ -6044,7 +6053,7 @@ index d5cb851d..df0b90e5 100644
                  // We need to match the combinator.
                  if *bucket_matches != BucketMatches::Unknown {
 diff --git a/servo/animation.rs b/servo/animation.rs
-index a5bf56c1..869ad0d8 100644
+index a5bf56c1..9a879cf6 100644
 --- a/servo/animation.rs
 +++ b/servo/animation.rs
 @@ -29,6 +29,9 @@ use crate::style_resolver::StyleResolverForElement;
@@ -6148,7 +6157,7 @@ index a5bf56c1..869ad0d8 100644
                      continue;
                  }
  
-@@ -599,9 +633,51 @@ pub struct Animation {
+@@ -599,9 +633,56 @@ pub struct Animation {
      /// Whether or not this animation is new and or has already been tracked
      /// by the script thread.
      pub is_new: bool,
@@ -6188,6 +6197,11 @@ index a5bf56c1..869ad0d8 100644
 +    /// Snowlark patch 118: whether `animation-play-state` is `paused` (a progress-driven
 +    /// animation is held whatever its state: the page plays and pauses it).
 +    pub play_paused: bool,
++
++    /// Snowlark patch 125: made by a style change that no rendering update has shown yet (Web
++    /// Animations 1 §4.5.10: a new CSS animation is played, so it is play-pending until the frame
++    /// that shows it). The embedder clears it after each rendering update.
++    pub play_pending: bool,
  }
  
  impl Animation {
@@ -6200,7 +6214,7 @@ index a5bf56c1..869ad0d8 100644
      /// Whether or not this animation is cancelled by changes from a new style.
      fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
          let new_ui = new_style.get_ui();
-@@ -613,7 +689,61 @@ impl Animation {
+@@ -613,7 +694,61 @@ impl Animation {
              None => return true,
          };
  
@@ -6263,7 +6277,7 @@ index a5bf56c1..869ad0d8 100644
      }
  
      /// Given the current time, advances this animation to the next iteration,
-@@ -629,7 +759,9 @@ impl Animation {
+@@ -629,7 +764,9 @@ impl Animation {
              return false;
          }
  
@@ -6274,7 +6288,7 @@ index a5bf56c1..869ad0d8 100644
      }
  
      /// Attempts to advance this animation by `n` iterations, but stops when reaching
-@@ -675,9 +807,22 @@ impl Animation {
+@@ -675,9 +812,22 @@ impl Animation {
          n
      }
  
@@ -6298,7 +6312,7 @@ index a5bf56c1..869ad0d8 100644
              KeyframesIterationState::Infinite(_) => f64::INFINITY,
          }
      }
-@@ -718,13 +863,30 @@ impl Animation {
+@@ -718,13 +868,30 @@ impl Animation {
          let progress = match self.state {
              AnimationState::Finished => return true,
              AnimationState::Paused(progress) => progress,
@@ -6330,17 +6344,20 @@ index a5bf56c1..869ad0d8 100644
      /// Updates the appropiate state from other animation.
      ///
      /// This happens when an animation is re-submitted to layout, presumably
-@@ -748,9 +910,21 @@ impl Animation {
+@@ -748,9 +915,24 @@ impl Animation {
          let old_direction = self.current_direction;
          let old_state = self.state.clone();
          let old_iteration_state = self.iteration_state.clone();
 +        let effect_replaced = self.effect_replaced;
 +        let script_canceled = self.script_canceled;
++        let play_pending = self.play_pending;
  
          *self = other.clone();
          self.current_direction = old_direction;
 +        // (Snowlark patch 96: a replaced effect stays replaced)
 +        self.effect_replaced = effect_replaced;
++        // (Snowlark patch 125: an update is no new animation)
++        self.play_pending = play_pending;
 +        // (Snowlark patch 124: one script canceled takes up its new timing and stays held)
 +        if script_canceled {
 +            self.script_canceled = true;
@@ -6352,7 +6369,7 @@ index a5bf56c1..869ad0d8 100644
  
          if self.delay != old_delay {
              // `started_at` incorporates the delay, so changing the delay necessarily changes `started_at`.
-@@ -759,7 +933,12 @@ impl Animation {
+@@ -759,7 +941,12 @@ impl Animation {
  
              match old_state {
                  Paused(old_progress) => {
@@ -6366,7 +6383,7 @@ index a5bf56c1..869ad0d8 100644
                      progress -= self.iterate_by(progress);
                      self.state = Paused(progress);
                  },
-@@ -774,7 +953,7 @@ impl Animation {
+@@ -774,7 +961,7 @@ impl Animation {
                  },
                  Canceled | Pending | Running => {
                      // Re-advance iterations from a fresh iteration state.
@@ -6375,7 +6392,7 @@ index a5bf56c1..869ad0d8 100644
                      match self.iteration_state {
                          KeyframesIterationState::Finite(ref mut current, _) => *current = 0.0,
                          _ => {},
-@@ -821,11 +1000,18 @@ impl Animation {
+@@ -821,11 +1008,18 @@ impl Animation {
              // If we're pausing the animation, compute the progress value.
              match (&mut self.state, &old_state) {
                  (&mut Pending, &Paused(progress)) => {
@@ -6396,7 +6413,7 @@ index a5bf56c1..869ad0d8 100644
                  },
                  _ => {},
              }
-@@ -841,7 +1027,8 @@ impl Animation {
+@@ -841,7 +1035,8 @@ impl Animation {
      /// Fill in an `AnimationValueMap` with values calculated from this animation at
      /// the given time value.
      fn get_property_declaration_at_time(&self, now: f64, map: &mut AnimationValueMap) {
@@ -6406,7 +6423,7 @@ index a5bf56c1..869ad0d8 100644
              // Nothing to do.
              return;
          }
-@@ -850,11 +1037,15 @@ impl Animation {
+@@ -850,11 +1045,15 @@ impl Animation {
          // >1.0 (after end or during multiple iterations).
          let progress = match self.state {
              AnimationState::Running | AnimationState::Pending | AnimationState::Finished => {
@@ -6423,7 +6440,7 @@ index a5bf56c1..869ad0d8 100644
  
          if progress < 0.
              && self.fill_mode != AnimationFillMode::Backwards
-@@ -992,19 +1183,30 @@ impl Animation {
+@@ -992,19 +1191,30 @@ impl Animation {
              let percentage_between_keyframes =
                  (next_keyframe.start_percentage - previous_keyframe.start_percentage).abs();
              let duration_between_keyframes = percentage_between_keyframes * self.duration;
@@ -6463,7 +6480,7 @@ index a5bf56c1..869ad0d8 100644
              };
  
              let value = animation.calculate_value(progress_between_keyframes);
-@@ -1036,6 +1238,10 @@ pub struct Transition {
+@@ -1036,6 +1246,10 @@ pub struct Transition {
      /// timeline when this transition was created plus any animation delay.
      pub start_time: f64,
  
@@ -6474,7 +6491,23 @@ index a5bf56c1..869ad0d8 100644
      /// The delay used for this transition.
      pub delay: f64,
  
-@@ -1072,9 +1278,11 @@ impl Transition {
+@@ -1056,6 +1270,15 @@ pub struct Transition {
+     /// If this `Transition` has been replaced by a new one this field is
+     /// used to help produce better reversed transitions.
+     pub reversing_shortening_factor: f64,
++
++    /// Snowlark patch 125: made by a style change that no rendering update has shown yet (CSS
++    /// Transitions 2 §4: a new transition is played, so it is play-pending until the frame that
++    /// shows it). The embedder clears it after each rendering update.
++    pub play_pending: bool,
++
++    /// Snowlark patch 126: the style change event that made it (CSS Transitions 2 §4.1: transitions
++    /// sort by when they were generated), numbered by the embedder after each restyle; 0 until then.
++    pub generation: u64,
+ }
+ 
+ impl Transition {
+@@ -1072,13 +1295,17 @@ impl Transition {
              to,
              timing_function: timing_function.clone(),
              duration,
@@ -6486,7 +6519,13 @@ index a5bf56c1..869ad0d8 100644
              delay,
              property_animation,
              state: AnimationState::Pending,
-@@ -1152,6 +1360,8 @@ impl Transition {
+             is_new: true,
++            play_pending: true,
++            generation: 0,
+             reversing_adjusted_start_value: from,
+             reversing_shortening_factor: 1.0,
+         }
+@@ -1152,6 +1379,8 @@ impl Transition {
              Ok(new_start) => self.property_animation.from = new_start,
              Err(..) => {},
          }
@@ -6495,7 +6534,7 @@ index a5bf56c1..869ad0d8 100644
      }
  
      /// Whether or not this animation has ended at the provided time. This does
-@@ -1161,6 +1371,12 @@ impl Transition {
+@@ -1161,6 +1390,12 @@ impl Transition {
          time >= self.start_time + (self.property_animation.duration)
      }
  
@@ -6508,7 +6547,7 @@ index a5bf56c1..869ad0d8 100644
      /// Update the given animation at a given point of progress.
      pub fn calculate_value(&self, time: f64) -> AnimationValue {
          let progress = if time < self.start_time {
-@@ -1294,8 +1510,29 @@ impl ElementAnimationSet {
+@@ -1294,8 +1529,29 @@ impl ElementAnimationSet {
      ) where
          E: TElement,
      {
@@ -6539,7 +6578,7 @@ index a5bf56c1..869ad0d8 100644
                  animation.state = AnimationState::Canceled;
              }
          }
-@@ -1320,7 +1557,11 @@ impl ElementAnimationSet {
+@@ -1320,7 +1576,11 @@ impl ElementAnimationSet {
          };
  
          // If the style of this element is display:none, then cancel all active transitions.
@@ -6552,7 +6591,7 @@ index a5bf56c1..869ad0d8 100644
              self.cancel_active_transitions();
              return;
          }
-@@ -1328,6 +1569,7 @@ impl ElementAnimationSet {
+@@ -1328,6 +1588,7 @@ impl ElementAnimationSet {
          if !might_need_transitions_update {
              return;
          }
@@ -6560,7 +6599,7 @@ index a5bf56c1..869ad0d8 100644
  
          // We convert old values into `before-change-style` here.
          if self.has_active_transition() || self.has_active_animation() {
-@@ -1365,6 +1607,22 @@ impl ElementAnimationSet {
+@@ -1365,6 +1626,22 @@ impl ElementAnimationSet {
              transition.state = AnimationState::Canceled;
              self.dirty = true;
          }
@@ -6583,7 +6622,7 @@ index a5bf56c1..869ad0d8 100644
      }
  
      fn start_transition_if_applicable(
-@@ -1759,6 +2017,18 @@ impl DocumentAnimationSet {
+@@ -1759,6 +2036,18 @@ impl DocumentAnimationSet {
      }
  }
  
@@ -6602,7 +6641,7 @@ index a5bf56c1..869ad0d8 100644
  /// Kick off any new transitions for this node and return all of the properties that are
  /// transitioning. This is at the end of calculating style for a single node.
  pub fn start_transitions_if_applicable(
-@@ -1778,6 +2048,42 @@ pub fn start_transitions_if_applicable(
+@@ -1778,6 +2067,42 @@ pub fn start_transitions_if_applicable(
      // Reversing the transition order here means that transitions defined later in the list
      // have preference, in accordance with the specification.
      //
@@ -6645,7 +6684,7 @@ index a5bf56c1..869ad0d8 100644
      // TODO: It would be better to be able to do this without having to allocate an array.
      // We should restructure the code or make `transition_properties()` return a reversible
      // iterator in order to avoid the allocation.
-@@ -1795,6 +2101,19 @@ pub fn start_transitions_if_applicable(
+@@ -1795,6 +2120,19 @@ pub fn start_transitions_if_applicable(
          }
  
          properties_that_transition.insert(physical_property);
@@ -6665,7 +6704,7 @@ index a5bf56c1..869ad0d8 100644
          animation_state.start_transition_if_applicable(
              context,
              &physical_property,
-@@ -1819,19 +2138,30 @@ pub fn maybe_start_animations<E>(
+@@ -1819,19 +2157,30 @@ pub fn maybe_start_animations<E>(
      E: TElement,
  {
      let style = new_style.get_ui();
@@ -6703,7 +6742,7 @@ index a5bf56c1..869ad0d8 100644
              continue;
          };
  
-@@ -1855,6 +2185,13 @@ pub fn maybe_start_animations<E>(
+@@ -1855,6 +2204,13 @@ pub fn maybe_start_animations<E>(
              AnimationDirection::Normal | AnimationDirection::Alternate => {
                  AnimationDirection::Normal
              },
@@ -6717,7 +6756,7 @@ index a5bf56c1..869ad0d8 100644
              AnimationDirection::Reverse | AnimationDirection::AlternateReverse => {
                  AnimationDirection::Reverse
              },
-@@ -1862,10 +2199,25 @@ pub fn maybe_start_animations<E>(
+@@ -1862,10 +2218,25 @@ pub fn maybe_start_animations<E>(
  
          let now = context.current_time_for_animations;
          let started_at = now + delay;
@@ -6747,7 +6786,7 @@ index a5bf56c1..869ad0d8 100644
          };
  
          // Determine the set of animating properties. This is not equivalent to the set of changed properties
-@@ -1907,24 +2259,104 @@ pub fn maybe_start_animations<E>(
+@@ -1907,24 +2278,105 @@ pub fn maybe_start_animations<E>(
              current_direction: initial_direction,
              number_of_animating_properties,
              is_new: true,
@@ -6765,6 +6804,7 @@ index a5bf56c1..869ad0d8 100644
 +                crate::values::generics::animation::AnimationDuration::Auto
 +            ),
 +            play_paused,
++            play_pending: true,
          };
  
          // If we started with a negative delay, make sure we iterate the animation if
